@@ -10,6 +10,17 @@
 #include <thread>
 #include <vector>
 
+#ifdef _WIN32
+#include <Windows.h>
+#elif defined(__APPLE__)
+#include <sys/sysctl.h>
+#elif defined(__linux__)
+#include <fstream>
+#include <set>
+#include <string>
+#include <utility>
+#endif
+
 #include <fmt/format.h>
 
 #if defined(_M_X86_64)
@@ -735,6 +746,58 @@ void RasterThreadPool::ProcessLane(int lane_index, u64 write)
     lane.read.notify_all();
 }
 
+// The number of physical cores (not hardware threads) available, or the number of hardware threads
+// where that isn't known.
+static int GetPhysicalCoreCount()
+{
+  const int hw_threads = std::max(1, static_cast<int>(std::thread::hardware_concurrency()));
+#ifdef _WIN32
+  DWORD length = 0;
+  GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &length);
+  if (GetLastError() == ERROR_INSUFFICIENT_BUFFER && length != 0)
+  {
+    std::vector<u8> buffer(length);
+    auto* const first = reinterpret_cast<SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*>(buffer.data());
+    if (GetLogicalProcessorInformationEx(RelationProcessorCore, first, &length))
+    {
+      int cores = 0;
+      for (DWORD offset = 0; offset < length;)
+      {
+        const auto* const info =
+            reinterpret_cast<const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*>(buffer.data() + offset);
+        if (info->Size == 0)
+          break;
+        if (info->Relationship == RelationProcessorCore)
+          cores++;
+        offset += info->Size;
+      }
+      if (cores > 0)
+        return std::min(cores, hw_threads);
+    }
+  }
+#elif defined(__APPLE__)
+  int cores = 0;
+  size_t size = sizeof(cores);
+  if (sysctlbyname("hw.physicalcpu", &cores, &size, nullptr, 0) == 0 && cores > 0)
+    return std::min(cores, hw_threads);
+#elif defined(__linux__)
+  std::set<std::pair<std::string, std::string>> cores;
+  for (int cpu = 0; cpu < hw_threads; cpu++)
+  {
+    const std::string dir = fmt::format("/sys/devices/system/cpu/cpu{}/topology/", cpu);
+    std::ifstream package_file(dir + "physical_package_id");
+    std::ifstream core_file(dir + "core_id");
+    std::string package, core;
+    if (!(package_file >> package) || !(core_file >> core))
+      return hw_threads;
+    cores.emplace(package, core);
+  }
+  if (!cores.empty())
+    return static_cast<int>(cores.size());
+#endif
+  return hw_threads;
+}
+
 void Init()
 {
   // The other slopes are set each for each primitive drawn, but zfreeze means that the z slope
@@ -742,10 +805,11 @@ void Init()
   ZSlope = Slope();
 
   // The GPU thread sets up triangles, and the worker threads rasterize them. The GPU thread spends
-  // much of its time waiting for the workers, so use one worker per hardware thread.
+  // much of its time waiting for the workers, so use one worker per physical core: a second worker
+  // on the same core mostly adds contention, as rasterization is bound by the core's execution units.
   int num_threads = Config::Get(Config::GFX_SW_RASTERIZER_THREADS);
   if (num_threads <= 0)
-    num_threads = std::max(1, static_cast<int>(std::thread::hardware_concurrency()));
+    num_threads = GetPhysicalCoreCount();
   num_threads = std::clamp(num_threads, 1, 64);
   s_pool.Start(num_threads == 1 ? 0 : num_threads);
 }
