@@ -162,6 +162,14 @@ struct TriangleJob
   const std::function<void(int, int)>* callback;
 };
 
+// Per-pixel state that a batch starts from, for batches that read left-over state that they never
+// write themselves (see GetCarryMode).
+struct CarrySnapshot
+{
+  Tev tev;
+  RasterBlock rasterBlock;
+};
+
 // Per-thread rasterization state
 struct RasterContext
 {
@@ -246,7 +254,9 @@ public:
 
   // Returns the state slot for a new batch; the caller fills it in, then calls SubmitBatch.
   BatchState& AllocateBatch();
-  void SubmitBatch();
+  // snapshot_carry: the batch reads per-pixel state left over from previous batches that it never
+  // writes itself, so all threads can rasterize it once they start from that state.
+  void SubmitBatch(bool snapshot_carry = false);
   void EndBatch();
 
   TriangleJob& AllocateJob();
@@ -285,6 +295,7 @@ private:
   std::unique_ptr<TriangleJob[]> m_jobs;
   std::unique_ptr<BatchState[]> m_batches;
   std::unique_ptr<u64[]> m_batch_job_end;  // m_write after the last job of each batch slot
+  std::vector<std::unique_ptr<CarrySnapshot>> m_carry;  // per batch slot, allocated when needed
 
   // GPU thread state
   u64 m_next_batch = 0;
@@ -323,7 +334,6 @@ static bool JobTouchesLane(const TriangleJob& job, int band_index, int num_bands
   }
 }
 static void MergeThreadCounters(RasterContext& ctx);
-static bool BatchReadsCarriedState(const BPMemory& bp);
 
 void RasterThreadPool::Start(int num_workers)
 {
@@ -334,6 +344,8 @@ void RasterThreadPool::Start(int num_workers)
   m_jobs = std::make_unique<TriangleJob[]>(JOB_RING_SIZE);
   m_batches = std::make_unique<BatchState[]>(BATCH_RING_SIZE);
   m_batch_job_end = std::make_unique<u64[]>(BATCH_RING_SIZE);
+  m_carry.clear();
+  m_carry.resize(BATCH_RING_SIZE);
   m_contexts.clear();
   for (int i = 0; i < num_lanes + 1; i++)
     m_contexts.push_back(std::make_unique<RasterContext>());
@@ -386,11 +398,27 @@ BatchState& RasterThreadPool::AllocateBatch()
   return *m_current_batch;
 }
 
-void RasterThreadPool::SubmitBatch()
+void RasterThreadPool::SubmitBatch(bool snapshot_carry)
 {
+  m_current_batch->carry = nullptr;
   if (m_lanes.empty())
   {
     m_direct = true;
+  }
+  else if (snapshot_carry && !m_current_batch->reads_carried_state)
+  {
+    // Every pixel of this batch sees the same left-over state (the batch never writes it), so
+    // capture the state that a single-threaded rasterizer would start the batch with, and let
+    // every thread start from it.
+    Sync();
+    MergeCarryState();
+    auto& snapshot = m_carry[m_current_batch_id % BATCH_RING_SIZE];
+    if (!snapshot)
+      snapshot = std::make_unique<CarrySnapshot>();
+    snapshot->tev.CopyCarryStateFrom(MainContext().tev);
+    snapshot->rasterBlock = MainContext().rasterBlock;
+    m_current_batch->carry = snapshot.get();
+    m_direct = false;
   }
   else if (m_current_batch->reads_carried_state)
   {
@@ -524,7 +552,7 @@ void RasterThreadPool::Sync()
 }
 
 // Make the GPU thread's context hold the per-pixel state that it would hold had it processed
-// every pixel itself (see BatchReadsCarriedState). Workers must be idle.
+// every pixel itself (see GetCarryMode). Workers must be idle.
 void RasterThreadPool::MergeCarryState()
 {
   RasterContext* last_tev = nullptr;
@@ -619,6 +647,11 @@ void RasterThreadPool::ProcessLane(int lane_index, u64 write)
       {
         ctx.tev.SetBatchState(*job.state);
         ctx.batch_id = job.batch_id;
+        if (const CarrySnapshot* carry = job.state->carry)
+        {
+          ctx.tev.CopyCarryStateFrom(carry->tev);
+          ctx.rasterBlock = carry->rasterBlock;
+        }
       }
       ctx.job = &job;
       RunJob(ctx, lane_index, num_lanes);
@@ -668,25 +701,51 @@ bool HasUnmergedWork()
   return s_pool.HasUnmergedWork();
 }
 
-// Returns true if, with the given GPU state, a pixel may read Tev or raster block state that it
-// didn't set itself, i.e. state left over from whichever pixel was drawn before it. Such batches
-// have to be rasterized on a single thread, in order, to give the same results.
-static bool BatchReadsCarriedState(const BPMemory& bp)
+// Whether, with the given GPU state, a pixel may read Tev or raster block state that it didn't set
+// itself, i.e. state left over from whichever pixel was drawn before it.
+enum class CarryMode
+{
+  // Every pixel sets everything it reads.
+  None,
+  // Pixels read left-over state that no pixel of the batch writes, so they all see the state that
+  // the batch starts with. Any thread can rasterize them once it starts from that state.
+  StartState,
+  // Pixels may read state left over from the previous pixel of the same batch. Such batches have
+  // to be rasterized on a single thread, in order, to give the same results.
+  Ordered,
+};
+
+static CarryMode GetCarryMode(const BPMemory& bp)
 {
   const u32 num_tex_gens = bp.genMode.numtexgens;
   const u32 num_color_chans = bp.genMode.numcolchans;
   const u32 num_ind_stages = bp.genMode.numindstages;
   const u32 num_tev_stages = bp.genMode.numtevstages + 1;
 
+  bool any_tex_enabled = false;
+  for (u32 stage = 0; stage < num_tev_stages; stage++)
+  {
+    if (bp.tevorders[stage >> 1].getEnable(stage & 1))
+      any_tex_enabled = true;
+  }
+
+  bool start_state = false;
+
   // Indirect stages sample using Uv[0] when there are no tex gens, and compute the LOD from the
-  // raster block's coordinates for the given tex coord.
+  // raster block's coordinates for the given tex coord. Neither is written for tex coords that
+  // don't exist.
   if (num_ind_stages > 0 && num_tex_gens == 0)
-    return true;
+    start_state = true;
   for (u32 i = 0; i < num_ind_stages; i++)
   {
     if (bp.tevindref.getTexCoord(i) >= num_tex_gens)
-      return true;
+      start_state = true;
   }
+
+  // With fb_addprev, the first stage adds to the texture coordinates computed by the last stage
+  // of the previous pixel.
+  if (bp.tevind[0].fb_addprev)
+    return CarryMode::Ordered;
 
   bool tex_color_set = false;
   for (u32 stage = 0; stage < num_tev_stages; stage++)
@@ -697,20 +756,25 @@ static bool BatchReadsCarriedState(const BPMemory& bp)
     const TevStageCombiner::AlphaCombiner& ac = bp.combiners[stage].alphaC;
     const TevStageIndirect& indirect = bp.tevind[stage];
 
-    // Indirect(): reads the indirect texture of stage bt, and bails out early on invalid values.
+    // Indirect() bails out early on invalid values, keeping the previous stage's (or pixel's)
+    // results.
     if (indirect.matrix_id.Value() > IndMtxId::T)
-      return true;
+      return CarryMode::Ordered;
+    // Indirect() reads the indirect texture of stage bt, which is only sampled for existing
+    // indirect stages.
     if (indirect.bt >= num_ind_stages &&
         (indirect.bs != IndTexBumpAlpha::Off || indirect.matrix_index != IndMtxIndex::Off))
     {
-      return true;
+      start_state = true;
     }
 
     if (order.getEnable(odd))
     {
       tex_color_set = true;
+      // The LOD is computed from the raster block's coordinates for this tex coord, which
+      // aren't written for tex coords that don't exist.
       if (order.getTexCoord(odd) >= num_tex_gens)
-        return true;
+        start_state = true;
     }
 
     const auto uses_color_arg = [&](TevColorArg arg) {
@@ -720,12 +784,18 @@ static bool BatchReadsCarriedState(const BPMemory& bp)
       return ac.a == arg || ac.b == arg || ac.c == arg || ac.d == arg;
     };
 
+    // The texture color is only written by stages that sample a texture.
     const bool uses_tex = uses_color_arg(TevColorArg::TexColor) ||
                           uses_color_arg(TevColorArg::TexAlpha) ||
                           uses_alpha_arg(TevAlphaArg::TexAlpha);
     if (uses_tex && !tex_color_set)
-      return true;
+    {
+      if (any_tex_enabled)
+        return CarryMode::Ordered;
+      start_state = true;
+    }
 
+    // Colors are only written for existing color channels.
     const bool uses_ras = uses_color_arg(TevColorArg::RasColor) ||
                           uses_color_arg(TevColorArg::RasAlpha) ||
                           uses_alpha_arg(TevAlphaArg::RasAlpha);
@@ -733,15 +803,16 @@ static bool BatchReadsCarriedState(const BPMemory& bp)
     if (uses_ras && ((chan == RasColorChan::Color0 && num_color_chans < 1) ||
                      (chan == RasColorChan::Color1 && num_color_chans < 2)))
     {
-      return true;
+      start_state = true;
     }
   }
 
-  // Z textures use the raw color of the last sampled texture.
+  // Z textures use the raw color of the last sampled texture, which is only written by stages
+  // that sample a texture.
   if (bp.ztex2.op != ZTexOp::Disabled && !tex_color_set)
-    return true;
+    start_state = true;
 
-  return false;
+  return start_state ? CarryMode::StartState : CarryMode::None;
 }
 
 void BeginBatch()
@@ -760,10 +831,11 @@ void BeginBatch()
   state.colors = pixel_shader_manager.constants.colors;
   state.kcolors = pixel_shader_manager.constants.kcolors;
   state.viewport_wd = xfmem.viewport.wd;
-  state.reads_carried_state = BatchReadsCarriedState(state.bp);
+  const CarryMode carry_mode = GetCarryMode(state.bp);
+  state.reads_carried_state = carry_mode == CarryMode::Ordered;
   TextureSampler::ResolveTextures(state);
 
-  s_pool.SubmitBatch();
+  s_pool.SubmitBatch(carry_mode == CarryMode::StartState);
 }
 
 void EndBatch()

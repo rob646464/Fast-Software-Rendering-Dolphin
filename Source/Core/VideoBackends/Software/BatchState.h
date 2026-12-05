@@ -18,6 +18,11 @@ struct DecodedLevel;
 constexpr int MAX_MIP_LEVELS = (255 >> 4) + 2;
 }  // namespace TextureSampler
 
+namespace Rasterizer
+{
+struct CarrySnapshot;
+}
+
 // A snapshot of all GPU state that rasterizing a batch depends on. Per-pixel code reads only this
 // (never the live bpmem/xfmem/constants), so batches can be rasterized after the GPU thread has
 // moved on.
@@ -39,4 +44,9 @@ struct BatchState
   // Whether pixels may read Tev/raster state left over from the previously drawn pixel, which
   // requires rasterizing in submission order on a single thread.
   bool reads_carried_state;
+
+  // For batches whose pixels only read left-over state that the batch itself never writes: the
+  // state a single-threaded rasterizer would have when starting the batch, which every thread
+  // loads before rasterizing it. nullptr otherwise.
+  const Rasterizer::CarrySnapshot* carry;
 };
