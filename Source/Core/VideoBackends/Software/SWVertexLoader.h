@@ -26,8 +26,14 @@ public:
 protected:
   void DrawCurrentBatch(u32 base_index, u32 num_indices, u32 base_vertex) override;
 
-  void SetFormat();
-  void ParseVertex(const PortableVertexDeclaration& vdec, int index);
+  void DrawSerial(const PortableVertexDeclaration& vdec, u32 num_indices);
+  // Returns false if the batch isn't worth splitting up (nothing was drawn then).
+  bool DrawParallel(const PortableVertexDeclaration& vdec, u32 num_indices);
+  // Parses and transforms a vertex. output must be zeroed.
+  void LoadVertex(InputVertexData& input, const PortableVertexDeclaration& vdec, u16 index,
+                  OutputVertexData* output);
+  void SetFormat(InputVertexData& vertex) const;
+  void ParseVertex(InputVertexData& vertex, const PortableVertexDeclaration& vdec, int index);
 
   InputVertexData m_vertex{};
   SetupUnit m_setup_unit;
@@ -39,4 +45,9 @@ protected:
   std::array<u64, VERTEX_CACHE_SIZE> m_vertex_cache_tags{};  // (batch << 16) | index
   std::array<OutputVertexData, VERTEX_CACHE_SIZE> m_vertex_cache{};
   u64 m_vertex_cache_batch = 0;
+
+  // Batches with at least this many indices transform their vertices on helper threads.
+  static constexpr u32 PARALLEL_MIN_INDICES = 96;
+  static constexpr u32 VERTICES_PER_CHUNK = 32;
+  std::vector<OutputVertexData> m_transformed;
 };

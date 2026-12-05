@@ -379,6 +379,158 @@ private:
 };
 
 RasterThreadPool s_pool;
+
+class ChunkHelperPool
+{
+public:
+  void Start(int num_helpers);
+  void Stop();
+  bool HasHelpers() const { return !m_threads.empty(); }
+
+  void StartChunks(const std::function<void(u32 chunk)>& func, u32 num_chunks);
+  void WaitForChunk(u32 chunk);
+  void FinishChunks();
+
+private:
+  void HelperMain();
+  // Claims and runs the next chunk of generation gen, if there's one left.
+  bool RunNextChunk(u32 gen);
+
+  std::vector<std::thread> m_threads;
+  std::atomic<bool> m_quit{false};
+
+  // Generation of the current set of chunks; changed (and waited on) to start helpers.
+  alignas(64) std::atomic<u32> m_gen{0};
+  std::atomic<int> m_sleepers{0};
+  // (generation << 32) | next chunk to claim: claiming checks the generation, so a helper still
+  // looking for work from a previous set of chunks never claims a chunk of the next one.
+  alignas(64) std::atomic<u64> m_claim{0};
+
+  // Written by the GPU thread only between sets of chunks, while no chunk is running (helpers
+  // looking for work from the previous set may still read them, but can't claim a chunk).
+  const std::function<void(u32 chunk)>* m_func = nullptr;
+  std::atomic<u32> m_num_chunks{0};
+  std::atomic<u64> m_float_control{0};
+  // The generation in which each chunk last ran.
+  std::unique_ptr<std::atomic<u32>[]> m_done;
+  u32 m_done_capacity = 0;
+};
+
+ChunkHelperPool s_chunk_helpers;
+
+void ChunkHelperPool::Start(int num_helpers)
+{
+  m_quit.store(false);
+  m_gen.store(0);
+  m_claim.store(0);
+  for (int i = 0; i < num_helpers; i++)
+    m_threads.emplace_back(&ChunkHelperPool::HelperMain, this);
+}
+
+void ChunkHelperPool::Stop()
+{
+  if (m_threads.empty())
+    return;
+  m_quit.store(true, std::memory_order_seq_cst);
+  m_gen.fetch_add(1, std::memory_order_seq_cst);
+  m_gen.notify_all();
+  for (auto& thread : m_threads)
+    thread.join();
+  m_threads.clear();
+}
+
+void ChunkHelperPool::StartChunks(const std::function<void(u32 chunk)>& func, u32 num_chunks)
+{
+  if (num_chunks > m_done_capacity)
+  {
+    m_done_capacity = std::max(num_chunks, m_done_capacity * 2);
+    m_done = std::make_unique<std::atomic<u32>[]>(m_done_capacity);
+    for (u32 i = 0; i < m_done_capacity; i++)
+      m_done[i].store(0, std::memory_order_relaxed);
+  }
+  // Generation 0 is never used, as m_done starts out with zeroes.
+  u32 gen = m_gen.load(std::memory_order_relaxed) + 1;
+  if (gen == 0)
+    gen = 1;
+  // Switch m_claim to the new generation first, so that no helper can claim a chunk of the
+  // previous generation with the new chunk count or function.
+  m_claim.store(u64(gen) << 32, std::memory_order_seq_cst);
+  m_func = &func;
+  m_num_chunks.store(num_chunks, std::memory_order_relaxed);
+  m_float_control.store(GetFloatControl(), std::memory_order_relaxed);
+  m_gen.store(gen, std::memory_order_seq_cst);
+  if (m_sleepers.load(std::memory_order_seq_cst) != 0)
+    m_gen.notify_all();
+}
+
+bool ChunkHelperPool::RunNextChunk(u32 gen)
+{
+  u64 claim = m_claim.load(std::memory_order_acquire);
+  u32 chunk;
+  do
+  {
+    if (static_cast<u32>(claim >> 32) != gen)
+      return false;
+    chunk = static_cast<u32>(claim);
+    if (chunk >= m_num_chunks.load(std::memory_order_relaxed))
+      return false;
+  } while (!m_claim.compare_exchange_weak(claim, claim + 1, std::memory_order_acq_rel));
+
+  (*m_func)(chunk);
+  m_done[chunk].store(gen, std::memory_order_release);
+  return true;
+}
+
+void ChunkHelperPool::WaitForChunk(u32 chunk)
+{
+  const u32 gen = m_gen.load(std::memory_order_relaxed);
+  while (m_done[chunk].load(std::memory_order_acquire) != gen)
+  {
+    if (!RunNextChunk(gen))
+      SpinPause();
+  }
+}
+
+void ChunkHelperPool::FinishChunks()
+{
+  const u32 num_chunks = m_num_chunks.load(std::memory_order_relaxed);
+  for (u32 chunk = 0; chunk < num_chunks; chunk++)
+    WaitForChunk(chunk);
+}
+
+void ChunkHelperPool::HelperMain()
+{
+  Common::SetCurrentThreadName("SW Vertex Helper");
+  t_float_control = GetFloatControl();
+
+  u32 seen_gen = 0;
+  while (true)
+  {
+    // Wait for a new set of chunks: spin for a while, since another one usually follows quickly.
+    u32 gen = m_gen.load(std::memory_order_acquire);
+    for (int spin = 0; gen == seen_gen && spin < 2048; spin++)
+    {
+      SpinPause();
+      gen = m_gen.load(std::memory_order_acquire);
+    }
+    while (gen == seen_gen)
+    {
+      m_sleepers.fetch_add(1, std::memory_order_seq_cst);
+      m_gen.wait(seen_gen, std::memory_order_seq_cst);
+      m_sleepers.fetch_sub(1, std::memory_order_seq_cst);
+      gen = m_gen.load(std::memory_order_acquire);
+    }
+    seen_gen = gen;
+    if (m_quit.load(std::memory_order_acquire))
+      return;
+
+    // m_float_control is written before m_gen is published.
+    UseFloatControl(m_float_control.load(std::memory_order_relaxed));
+    while (RunNextChunk(gen))
+    {
+    }
+  }
+}
 }  // namespace
 
 static void RasterizeTriangle(RasterContext& ctx, int band_index, int num_bands);
@@ -859,12 +1011,41 @@ void Init()
     num_threads = GetPhysicalCoreCount();
   num_threads = std::clamp(num_threads, 1, 64);
   s_pool.Start(num_threads == 1 ? 0 : num_threads);
+
+  // Vertex helpers mostly run while the rasterizer threads are waiting for triangles, so use the
+  // hardware threads that the rasterizer threads leave over (or at least one).
+  if (num_threads > 1)
+  {
+    const int hw_threads = static_cast<int>(std::thread::hardware_concurrency());
+    s_chunk_helpers.Start(std::clamp(hw_threads - num_threads, 1, 3));
+  }
 }
 
 void Shutdown()
 {
+  s_chunk_helpers.Stop();
   s_pool.Stop();
   TextureSampler::ClearCache();
+}
+
+bool HasChunkHelpers()
+{
+  return s_chunk_helpers.HasHelpers();
+}
+
+void StartChunks(const std::function<void(u32 chunk)>& func, u32 num_chunks)
+{
+  s_chunk_helpers.StartChunks(func, num_chunks);
+}
+
+void WaitForChunk(u32 chunk)
+{
+  s_chunk_helpers.WaitForChunk(chunk);
+}
+
+void FinishChunks()
+{
+  s_chunk_helpers.FinishChunks();
 }
 
 void Sync()

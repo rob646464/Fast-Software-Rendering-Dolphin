@@ -26,6 +26,20 @@ void QueueClear();
 // rasterizer threads, and waits for it to finish. Must be called on the GPU thread.
 void RunParallel(const std::function<void(int index, int count)>& func);
 
+// Helper threads for GPU-thread work that splits into independent chunks (transforming vertices),
+// separate from the rasterizer threads so that the work doesn't wait behind queued rasterization.
+// Must be called on the GPU thread.
+//
+// Whether there are helper threads (otherwise, don't bother splitting work into chunks).
+bool HasChunkHelpers();
+// Starts running func(chunk) for every chunk in [0, num_chunks) on the helper threads, which
+// claim chunks in order. func must stay valid until FinishChunks returns.
+void StartChunks(const std::function<void(u32 chunk)>& func, u32 num_chunks);
+// Waits until the given chunk has run, running unclaimed chunks on this thread meanwhile.
+void WaitForChunk(u32 chunk);
+// Waits until every chunk has run.
+void FinishChunks();
+
 // Waits for all queued rasterization to finish and updates perf counters, the bounding box and
 // statistics. Must be called (on the GPU thread) before anything reads the EFB or those values.
 void Sync();

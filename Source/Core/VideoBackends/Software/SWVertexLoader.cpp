@@ -3,6 +3,7 @@
 
 #include "VideoBackends/Software/SWVertexLoader.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstring>
 #include <limits>
@@ -66,8 +67,41 @@ void SWVertexLoader::DrawCurrentBatch(u32 base_index, u32 num_indices, u32 base_
   m_setup_unit.Init(primitive_type);
   Rasterizer::BeginBatch();
 
+  const PortableVertexDeclaration& vdec =
+      VertexLoaderManager::GetCurrentVertexFormat()->GetVertexDeclaration();
+  const u32 index_count = m_index_generator.GetIndexLen();
+  if (!Rasterizer::HasChunkHelpers() || index_count < PARALLEL_MIN_INDICES ||
+      !DrawParallel(vdec, index_count))
+  {
+    DrawSerial(vdec, index_count);
+  }
+
+  // Rasterization may still be in progress on other threads after this.
+  Rasterizer::EndBatch();
+
+  INCSTAT(g_stats.this_frame.num_drawn_objects);
+}
+
+void SWVertexLoader::LoadVertex(InputVertexData& input, const PortableVertexDeclaration& vdec,
+                                u16 index, OutputVertexData* output)
+{
+  memset(static_cast<void*>(&input), 0, sizeof(input));
+
+  // parse the videocommon format to our own struct format (input)
+  SetFormat(input);
+  ParseVertex(input, vdec, index);
+
+  // transform this vertex so that it can be used for rasterization (output)
+  TransformUnit::TransformPosition(&input, output);
+  TransformUnit::TransformNormal(&input, output);
+  TransformUnit::TransformColor(&input, output);
+  TransformUnit::TransformTexCoord(&input, output);
+}
+
+void SWVertexLoader::DrawSerial(const PortableVertexDeclaration& vdec, u32 num_indices)
+{
   m_vertex_cache_batch++;
-  for (u32 i = 0; i < m_index_generator.GetIndexLen(); i++)
+  for (u32 i = 0; i < num_indices; i++)
   {
     const u16 index = m_cpu_index_buffer[i];
     OutputVertexData* outVertex = m_setup_unit.GetVertex();
@@ -81,18 +115,7 @@ void SWVertexLoader::DrawCurrentBatch(u32 base_index, u32 num_indices, u32 base_
     }
     else
     {
-      memset(static_cast<void*>(&m_vertex), 0, sizeof(m_vertex));
-
-      // parse the videocommon format to our own struct format (m_vertex)
-      SetFormat();
-      ParseVertex(VertexLoaderManager::GetCurrentVertexFormat()->GetVertexDeclaration(), index);
-
-      // transform this vertex so that it can be used for rasterization (outVertex)
-      TransformUnit::TransformPosition(&m_vertex, outVertex);
-      TransformUnit::TransformNormal(&m_vertex, outVertex);
-      TransformUnit::TransformColor(&m_vertex, outVertex);
-      TransformUnit::TransformTexCoord(&m_vertex, outVertex);
-
+      LoadVertex(m_vertex, vdec, index, outVertex);
       std::memcpy(static_cast<void*>(&m_vertex_cache[slot]), outVertex, sizeof(*outVertex));
       m_vertex_cache_tags[slot] = tag;
     }
@@ -102,24 +125,70 @@ void SWVertexLoader::DrawCurrentBatch(u32 base_index, u32 num_indices, u32 base_
 
     INCSTAT(g_stats.this_frame.num_vertices_loaded);
   }
-
-  // Rasterization may still be in progress on other threads after this.
-  Rasterizer::EndBatch();
-
-  INCSTAT(g_stats.this_frame.num_drawn_objects);
 }
 
-void SWVertexLoader::SetFormat()
+bool SWVertexLoader::DrawParallel(const PortableVertexDeclaration& vdec, u32 num_indices)
 {
-  m_vertex.posMtx = xfmem.MatrixIndexA.PosNormalMtxIdx;
-  m_vertex.texMtx[0] = xfmem.MatrixIndexA.Tex0MtxIdx;
-  m_vertex.texMtx[1] = xfmem.MatrixIndexA.Tex1MtxIdx;
-  m_vertex.texMtx[2] = xfmem.MatrixIndexA.Tex2MtxIdx;
-  m_vertex.texMtx[3] = xfmem.MatrixIndexA.Tex3MtxIdx;
-  m_vertex.texMtx[4] = xfmem.MatrixIndexB.Tex4MtxIdx;
-  m_vertex.texMtx[5] = xfmem.MatrixIndexB.Tex5MtxIdx;
-  m_vertex.texMtx[6] = xfmem.MatrixIndexB.Tex6MtxIdx;
-  m_vertex.texMtx[7] = xfmem.MatrixIndexB.Tex7MtxIdx;
+  u16 min_index = 0xffff;
+  u16 max_index = 0;
+  for (u32 i = 0; i < num_indices; i++)
+  {
+    min_index = std::min(min_index, m_cpu_index_buffer[i]);
+    max_index = std::max(max_index, m_cpu_index_buffer[i]);
+  }
+  // Every vertex in the range of used indices gets transformed, so don't bother if most aren't
+  // used.
+  const u32 num_vertices = u32(max_index) - min_index + 1;
+  if (num_vertices > num_indices * 2)
+    return false;
+
+  // Transform the vertices in chunks on the helper threads while this thread assembles and
+  // rasterizes primitives in order, waiting for the chunks it needs. Each vertex is transformed
+  // exactly as in DrawSerial (into zeroed memory).
+  if (m_transformed.size() < num_vertices)
+    m_transformed.resize(num_vertices);
+  const auto transform_chunk = [&](u32 chunk) {
+    InputVertexData input;
+    const u32 first = chunk * VERTICES_PER_CHUNK;
+    const u32 last = std::min(first + VERTICES_PER_CHUNK, num_vertices);
+    for (u32 v = first; v < last; v++)
+    {
+      OutputVertexData* output = &m_transformed[v];
+      memset(static_cast<void*>(output), 0, sizeof(*output));
+      LoadVertex(input, vdec, static_cast<u16>(min_index + v), output);
+    }
+  };
+  Rasterizer::StartChunks(transform_chunk,
+                          (num_vertices + VERTICES_PER_CHUNK - 1) / VERTICES_PER_CHUNK);
+
+  for (u32 i = 0; i < num_indices; i++)
+  {
+    const u32 v = m_cpu_index_buffer[i] - min_index;
+    Rasterizer::WaitForChunk(v / VERTICES_PER_CHUNK);
+    OutputVertexData* outVertex = m_setup_unit.GetVertex();
+    std::memcpy(static_cast<void*>(outVertex), &m_transformed[v], sizeof(*outVertex));
+
+    // assemble and rasterize the primitive
+    m_setup_unit.SetupVertex();
+
+    INCSTAT(g_stats.this_frame.num_vertices_loaded);
+  }
+
+  Rasterizer::FinishChunks();
+  return true;
+}
+
+void SWVertexLoader::SetFormat(InputVertexData& vertex) const
+{
+  vertex.posMtx = xfmem.MatrixIndexA.PosNormalMtxIdx;
+  vertex.texMtx[0] = xfmem.MatrixIndexA.Tex0MtxIdx;
+  vertex.texMtx[1] = xfmem.MatrixIndexA.Tex1MtxIdx;
+  vertex.texMtx[2] = xfmem.MatrixIndexA.Tex2MtxIdx;
+  vertex.texMtx[3] = xfmem.MatrixIndexA.Tex3MtxIdx;
+  vertex.texMtx[4] = xfmem.MatrixIndexB.Tex4MtxIdx;
+  vertex.texMtx[5] = xfmem.MatrixIndexB.Tex5MtxIdx;
+  vertex.texMtx[6] = xfmem.MatrixIndexB.Tex6MtxIdx;
+  vertex.texMtx[7] = xfmem.MatrixIndexB.Tex7MtxIdx;
 }
 
 template <typename T, typename I>
@@ -210,55 +279,56 @@ static void ParseColorAttributes(InputVertexData* dst, DataReader& src,
   }
 }
 
-void SWVertexLoader::ParseVertex(const PortableVertexDeclaration& vdec, int index)
+void SWVertexLoader::ParseVertex(InputVertexData& vertex, const PortableVertexDeclaration& vdec,
+                                 int index)
 {
   DataReader src(m_cpu_vertex_buffer.data(),
                  m_cpu_vertex_buffer.data() + m_cpu_vertex_buffer.size());
   src.Skip(index * vdec.stride);
 
-  ReadVertexAttribute<float>(&m_vertex.position.x, src, vdec.position, 0, 3, false);
+  ReadVertexAttribute<float>(&vertex.position.x, src, vdec.position, 0, 3, false);
 
-  for (std::size_t i = 0; i < m_vertex.normal.size(); i++)
+  for (std::size_t i = 0; i < vertex.normal.size(); i++)
   {
-    ReadVertexAttribute<float>(&m_vertex.normal[i].x, src, vdec.normals[i], 0, 3, false);
+    ReadVertexAttribute<float>(&vertex.normal[i].x, src, vdec.normals[i], 0, 3, false);
   }
   if (!vdec.normals[0].enable)
   {
     auto& system = Core::System::GetInstance();
     auto& vertex_shader_manager = system.GetVertexShaderManager();
-    m_vertex.normal[0].x = vertex_shader_manager.constants.cached_normal[0];
-    m_vertex.normal[0].y = vertex_shader_manager.constants.cached_normal[1];
-    m_vertex.normal[0].z = vertex_shader_manager.constants.cached_normal[2];
+    vertex.normal[0].x = vertex_shader_manager.constants.cached_normal[0];
+    vertex.normal[0].y = vertex_shader_manager.constants.cached_normal[1];
+    vertex.normal[0].z = vertex_shader_manager.constants.cached_normal[2];
   }
   if (!vdec.normals[1].enable)
   {
     auto& system = Core::System::GetInstance();
     auto& vertex_shader_manager = system.GetVertexShaderManager();
-    m_vertex.normal[1].x = vertex_shader_manager.constants.cached_tangent[0];
-    m_vertex.normal[1].y = vertex_shader_manager.constants.cached_tangent[1];
-    m_vertex.normal[1].z = vertex_shader_manager.constants.cached_tangent[2];
+    vertex.normal[1].x = vertex_shader_manager.constants.cached_tangent[0];
+    vertex.normal[1].y = vertex_shader_manager.constants.cached_tangent[1];
+    vertex.normal[1].z = vertex_shader_manager.constants.cached_tangent[2];
   }
   if (!vdec.normals[2].enable)
   {
     auto& system = Core::System::GetInstance();
     auto& vertex_shader_manager = system.GetVertexShaderManager();
-    m_vertex.normal[2].x = vertex_shader_manager.constants.cached_binormal[0];
-    m_vertex.normal[2].y = vertex_shader_manager.constants.cached_binormal[1];
-    m_vertex.normal[2].z = vertex_shader_manager.constants.cached_binormal[2];
+    vertex.normal[2].x = vertex_shader_manager.constants.cached_binormal[0];
+    vertex.normal[2].y = vertex_shader_manager.constants.cached_binormal[1];
+    vertex.normal[2].z = vertex_shader_manager.constants.cached_binormal[2];
   }
 
-  ParseColorAttributes(&m_vertex, src, vdec);
+  ParseColorAttributes(&vertex, src, vdec);
 
-  for (std::size_t i = 0; i < m_vertex.texCoords.size(); i++)
+  for (std::size_t i = 0; i < vertex.texCoords.size(); i++)
   {
-    ReadVertexAttribute<float>(&m_vertex.texCoords[i].x, src, vdec.texcoords[i], 0, 2, false);
+    ReadVertexAttribute<float>(&vertex.texCoords[i].x, src, vdec.texcoords[i], 0, 2, false);
 
     // the texmtr is stored as third component of the texCoord
     if (vdec.texcoords[i].components >= 3)
     {
-      ReadVertexAttribute<u8>(&m_vertex.texMtx[i], src, vdec.texcoords[i], 2, 1, false);
+      ReadVertexAttribute<u8>(&vertex.texMtx[i], src, vdec.texcoords[i], 2, 1, false);
     }
   }
 
-  ReadVertexAttribute<u8>(&m_vertex.posMtx, src, vdec.posmtx, 0, 1, false);
+  ReadVertexAttribute<u8>(&vertex.posMtx, src, vdec.posmtx, 0, 1, false);
 }
