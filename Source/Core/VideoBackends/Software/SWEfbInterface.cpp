@@ -661,61 +661,67 @@ void EncodeXFB(u8* xfb_in_ram, u32 memory_stride, const MathUtil::Rectangle<int>
     // this will show up as wrongly encoded
   }
 
-  // Scanline buffer, leave room for borders
-  yuv444 scanline[EFB_WIDTH + 2];
-
   static std::vector<yuv422_packed> source;
   source.resize(EFB_WIDTH * EFB_HEIGHT);
-  yuv422_packed* src_ptr = &source[0];
 
-  for (int y = source_rect.top; y < source_rect.bottom; y++)
-  {
-    // Clamping behavior
-    //   NOTE: when the clamp bits aren't set, the hardware will happily read beyond the EFB,
-    //         which returns random garbage from the empty bus (confirmed by hardware tests).
-    //
-    //         In our implementation, the garbage just so happens to be the top or bottom row.
-    //         Statistically, that could happen.
-    const u16 y_prev = static_cast<u16>(std::max(clamp_top ? source_rect.top : 0, y - 1));
-    const u16 y_next = static_cast<u16>(
-        std::min<int>((clamp_bottom ? source_rect.bottom : EFB_HEIGHT) - 1, y + 1));
+  // Rows are independent of each other, so they're split between the rasterizer threads.
+  const auto encode_rows = [&](int index, int count) {
+    // Scanline buffer, leave room for borders
+    yuv444 scanline[EFB_WIDTH + 2];
 
-    // Get a scanline of YUV pixels in 4:4:4 format
-    for (int i = 1, x = left; x < right; i++, x++)
+    for (int y = source_rect.top; y < source_rect.bottom; y++)
     {
-      // Get RGB colors
-      std::array<u32, 3> colors = {{GetColor(x, y_prev), GetColor(x, y), GetColor(x, y_next)}};
+      if (count > 1 && (((y - source_rect.top) >> 3) % count) != index)
+        continue;
+      yuv422_packed* src_ptr = &source[(y - source_rect.top) * memory_stride];
 
-      // Vertical Filter (Multisampling resolve, deflicker, brightness)
-      u32 filtered = VerticalFilter(colors, filter_coefficients, disable_copy_filter);
+      // Clamping behavior
+      //   NOTE: when the clamp bits aren't set, the hardware will happily read beyond the EFB,
+      //         which returns random garbage from the empty bus (confirmed by hardware tests).
+      //
+      //         In our implementation, the garbage just so happens to be the top or bottom row.
+      //         Statistically, that could happen.
+      const u16 y_prev = static_cast<u16>(std::max(clamp_top ? source_rect.top : 0, y - 1));
+      const u16 y_next = static_cast<u16>(
+          std::min<int>((clamp_bottom ? source_rect.bottom : EFB_HEIGHT) - 1, y + 1));
 
-      // Gamma correction happens here.
-      filtered = GammaCorrection(filtered, gamma_table);
+      // Get a scanline of YUV pixels in 4:4:4 format
+      for (int i = 1, x = left; x < right; i++, x++)
+      {
+        // Get RGB colors
+        std::array<u32, 3> colors = {{GetColor(x, y_prev), GetColor(x, y), GetColor(x, y_next)}};
 
-      scanline[i] = ConvertColorToYUV(filtered);
+        // Vertical Filter (Multisampling resolve, deflicker, brightness)
+        u32 filtered = VerticalFilter(colors, filter_coefficients, disable_copy_filter);
+
+        // Gamma correction happens here.
+        filtered = GammaCorrection(filtered, gamma_table);
+
+        scanline[i] = ConvertColorToYUV(filtered);
+      }
+
+      // Flipper clamps the border colors
+      scanline[0] = scanline[1];
+      scanline[right + 1] = scanline[right];
+
+      // And Downsample them to 4:2:2
+      for (int i = 1, x = left; x < right; i += 2, x += 2)
+      {
+        // YU pixel
+        src_ptr[x].Y = scanline[i].Y + 16;
+        // we mix our color differences in 10 bit space so it will round more accurately
+        // U[i] = 1/4 * U[i-1] + 1/2 * U[i] + 1/4 * U[i+1]
+        src_ptr[x].UV = 128 + ((scanline[i - 1].U + (scanline[i].U << 1) + scanline[i + 1].U) >> 2);
+
+        // YV pixel
+        src_ptr[x + 1].Y = scanline[i + 1].Y + 16;
+        // V[i] = 1/4 * V[i-1] + 1/2 * V[i] + 1/4 * V[i+1]
+        src_ptr[x + 1].UV =
+            128 + ((scanline[i - 1].V + (scanline[i].V << 1) + scanline[i + 1].V) >> 2);
+      }
     }
-
-    // Flipper clamps the border colors
-    scanline[0] = scanline[1];
-    scanline[right + 1] = scanline[right];
-
-    // And Downsample them to 4:2:2
-    for (int i = 1, x = left; x < right; i += 2, x += 2)
-    {
-      // YU pixel
-      src_ptr[x].Y = scanline[i].Y + 16;
-      // we mix our color differences in 10 bit space so it will round more accurately
-      // U[i] = 1/4 * U[i-1] + 1/2 * U[i] + 1/4 * U[i+1]
-      src_ptr[x].UV = 128 + ((scanline[i - 1].U + (scanline[i].U << 1) + scanline[i + 1].U) >> 2);
-
-      // YV pixel
-      src_ptr[x + 1].Y = scanline[i + 1].Y + 16;
-      // V[i] = 1/4 * V[i-1] + 1/2 * V[i] + 1/4 * V[i+1]
-      src_ptr[x + 1].UV =
-          128 + ((scanline[i - 1].V + (scanline[i].V << 1) + scanline[i + 1].V) >> 2);
-    }
-    src_ptr += memory_stride;
-  }
+  };
+  Rasterizer::RunParallel(encode_rows);
 
   const int src_width = source_rect.GetWidth();
   const int src_height = source_rect.GetHeight();

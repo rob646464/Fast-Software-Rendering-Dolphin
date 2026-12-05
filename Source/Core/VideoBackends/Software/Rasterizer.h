@@ -3,6 +3,8 @@
 
 #pragma once
 
+#include <functional>
+
 #include "Common/CommonTypes.h"
 
 struct OutputVertexData;
@@ -19,6 +21,10 @@ void EndBatch();
 
 // Queues clearing the EFB copy source rectangle with the current clear color and depth.
 void QueueClear();
+
+// Waits for all queued work, then runs func(index, count) for every index in [0, count) on the
+// rasterizer threads, and waits for it to finish. Must be called on the GPU thread.
+void RunParallel(const std::function<void(int index, int count)>& func);
 
 // Waits for all queued rasterization to finish and updates perf counters, the bounding box and
 // statistics. Must be called (on the GPU thread) before anything reads the EFB or those values.

@@ -129,6 +129,7 @@ struct TriangleJob
   {
     Triangle,
     Clear,
+    Callback,
   };
   Type type;
 
@@ -155,6 +156,9 @@ struct TriangleJob
   // Clears only
   u32 clear_color;
   u32 clear_z;
+
+  // Callbacks only
+  const std::function<void(int, int)>* callback;
 };
 
 // Per-thread rasterization state
@@ -725,10 +729,38 @@ static void RunClear(const TriangleJob& job, int band_index, int num_bands)
 
 static void RunJob(RasterContext& ctx, int band_index, int num_bands)
 {
-  if (ctx.job->type == TriangleJob::Type::Clear) [[unlikely]]
-    RunClear(*ctx.job, band_index, num_bands);
-  else
+  switch (ctx.job->type)
+  {
+  case TriangleJob::Type::Triangle:
     RasterizeTriangle(ctx, band_index, num_bands);
+    break;
+  case TriangleJob::Type::Clear:
+    RunClear(*ctx.job, band_index, num_bands);
+    break;
+  case TriangleJob::Type::Callback:
+    (*ctx.job->callback)(band_index, num_bands);
+    break;
+  }
+}
+
+void RunParallel(const std::function<void(int index, int count)>& func)
+{
+  s_pool.Sync();
+
+  BatchState& state = s_pool.AllocateBatch();
+  std::memcpy(static_cast<void*>(&state.bp), &bpmem, sizeof(BPMemory));
+  state.reads_carried_state = false;
+  for (auto& levels : state.tex_levels)
+    levels.fill(nullptr);
+  s_pool.SubmitBatch();
+
+  TriangleJob& job = s_pool.AllocateJob();
+  job.type = TriangleJob::Type::Callback;
+  job.callback = &func;
+  s_pool.PublishJob();
+
+  s_pool.EndBatch();
+  s_pool.Sync();
 }
 
 static void MergeThreadCounters(RasterContext& ctx)
