@@ -20,6 +20,7 @@
 
 #include "Common/Assert.h"
 #include "VideoBackends/Software/BatchState.h"
+#include "VideoBackends/Software/Rasterizer.h"
 #include "VideoCommon/BPMemory.h"
 #include "VideoCommon/TextureDecoder.h"
 
@@ -263,7 +264,8 @@ size_t GetReadableSize(std::span<const u8> span, size_t size)
   return std::min(span.size(), size);
 }
 
-const DecodedLevel* LookupLevel(const BPMemory& bp, u8 texmap, s32 mip)
+// on_gpu_thread: whether this is the GPU thread, which may decode on the vertex helper threads.
+const DecodedLevel* LookupLevel(const BPMemory& bp, u8 texmap, s32 mip, bool on_gpu_thread)
 {
   const LevelSource src = GetLevelSource(bp, texmap, mip);
   const int width = src.image_width_minus_1 + 1;
@@ -336,13 +338,31 @@ const DecodedLevel* LookupLevel(const BPMemory& bp, u8 texmap, s32 mip)
     level.width = width;
     level.height = height;
     level.texels.resize(size_t(width) * size_t(height));
-    for (int t = 0; t < height; t++)
-    {
-      for (int s = 0; s < width; s++)
+    // Rows are independent of each other, so large levels are decoded on the helper threads.
+    constexpr int ROWS_PER_CHUNK = 8;
+    const auto decode_rows = [&](u32 chunk) {
+      const int first = static_cast<int>(chunk) * ROWS_PER_CHUNK;
+      const int last = std::min(first + ROWS_PER_CHUNK, height);
+      for (int t = first; t < last; t++)
       {
-        DecodeTexel(hashed_src, s, t,
-                    reinterpret_cast<u8*>(&level.texels[size_t(t) * size_t(width) + s]));
+        for (int s = 0; s < width; s++)
+        {
+          DecodeTexel(hashed_src, s, t,
+                      reinterpret_cast<u8*>(&level.texels[size_t(t) * size_t(width) + s]));
+        }
       }
+    };
+    const u32 num_chunks = static_cast<u32>((height + ROWS_PER_CHUNK - 1) / ROWS_PER_CHUNK);
+    if (on_gpu_thread && num_chunks > 1 && width * height >= 4096 &&
+        Rasterizer::HasChunkHelpers())
+    {
+      Rasterizer::StartChunks(decode_rows, num_chunks);
+      Rasterizer::FinishChunks();
+    }
+    else
+    {
+      for (u32 chunk = 0; chunk < num_chunks; chunk++)
+        decode_rows(chunk);
     }
     s_cache_bytes += level.texels.size() * sizeof(u32);
     it = s_cache.emplace(key, std::move(level)).first;
@@ -359,7 +379,7 @@ inline const DecodedLevel& GetLevel(const BatchState& state, u8 texmap, s32 mip)
   {
     // ResolveTextures should have covered every level that can be sampled.
     ASSERT_MSG(VIDEO, false, "Unexpected texture level {} for texmap {}", mip, texmap);
-    level = LookupLevel(state.bp, texmap, mip);
+    level = LookupLevel(state.bp, texmap, mip, false);
   }
   return *level;
 }
@@ -415,7 +435,7 @@ void ResolveTextures(BatchState& state)
     for (int level = 0; level < MAX_MIP_LEVELS; level++)
     {
       state.tex_levels[texmap][level] =
-          used[texmap][level] ? LookupLevel(bp, static_cast<u8>(texmap), level) : nullptr;
+          used[texmap][level] ? LookupLevel(bp, static_cast<u8>(texmap), level, true) : nullptr;
     }
   }
 }
