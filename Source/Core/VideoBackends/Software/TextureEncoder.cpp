@@ -201,6 +201,12 @@ static inline void BoxfilterRGB_to_xx8(const u8* src, u8* x1, u8* x2, int comp1,
   *x2 = x16_2 >> 2;
 }
 
+// Rows of blocks are independent of each other (each reads its own EFB rows and writes its own
+// output row), so they're split between the rasterizer threads: the thread running an encoder only
+// encodes the rows of blocks with tBlk % s_row_count == s_row_index, skipping over the others.
+static thread_local int s_row_index = 0;
+static thread_local int s_row_count = 1;
+
 static void SetBlockDimensions(int blkWidthLog2, int blkHeightLog2, u16* sBlkCount, u16* tBlkCount,
                                u16* sBlkSize, u16* tBlkSize)
 {
@@ -237,6 +243,12 @@ static void SetSpans(int sBlkSize, int tBlkSize, s32* tSpan, s32* sBlkSpan, s32*
 #define ENCODE_LOOP_BLOCKS                                                                         \
   for (int tBlk = 0; tBlk < tBlkCount; tBlk++)                                                     \
   {                                                                                                \
+    if (s_row_count > 1 && tBlk % s_row_count != s_row_index)                                      \
+    {                                                                                              \
+      src += 640 * tBlkSize * (3 << bpmem.triggerEFBCopy.half_scale);                              \
+      dstBlockStart += writeStride;                                                                \
+      continue;                                                                                    \
+    }                                                                                              \
     dst = dstBlockStart;                                                                           \
     for (int sBlk = 0; sBlk < sBlkCount; sBlk++)                                                   \
     {                                                                                              \
@@ -1432,46 +1444,52 @@ void EncodeEfbCopy(u8* dst, const EFBCopyParams& params, u32 native_width, u32 b
 {
   const u8* src = EfbInterface::GetPixelPointer(src_rect.left, src_rect.top, params.depth);
 
-  if (scale_by_half)
-  {
-    switch (params.efb_format)
+  const auto encode_rows = [&](int index, int count) {
+    s_row_index = index;
+    s_row_count = count;
+    if (scale_by_half)
     {
-    case PixelFormat::RGBA6_Z24:
-      EncodeRGBA6halfscale(dst, src, params.copy_format, params.yuv);
-      break;
-    case PixelFormat::RGB8_Z24:
-      EncodeRGB8halfscale(dst, src, params.copy_format, params.yuv);
-      break;
-    case PixelFormat::RGB565_Z16:
-      EncodeRGB8halfscale(dst, src, params.copy_format, params.yuv);
-      break;
-    case PixelFormat::Z24:
-      EncodeZ24halfscale(dst, src, params.copy_format);
-      break;
-    default:
-      break;
+      switch (params.efb_format)
+      {
+      case PixelFormat::RGBA6_Z24:
+        EncodeRGBA6halfscale(dst, src, params.copy_format, params.yuv);
+        break;
+      case PixelFormat::RGB8_Z24:
+        EncodeRGB8halfscale(dst, src, params.copy_format, params.yuv);
+        break;
+      case PixelFormat::RGB565_Z16:
+        EncodeRGB8halfscale(dst, src, params.copy_format, params.yuv);
+        break;
+      case PixelFormat::Z24:
+        EncodeZ24halfscale(dst, src, params.copy_format);
+        break;
+      default:
+        break;
+      }
     }
-  }
-  else
-  {
-    switch (params.efb_format)
+    else
     {
-    case PixelFormat::RGBA6_Z24:
-      EncodeRGBA6(dst, src, params.copy_format, params.yuv);
-      break;
-    case PixelFormat::RGB8_Z24:
-      EncodeRGB8(dst, src, params.copy_format, params.yuv);
-      break;
-    case PixelFormat::RGB565_Z16:
-      EncodeRGB8(dst, src, params.copy_format, params.yuv);
-      break;
-    case PixelFormat::Z24:
-      EncodeZ24(dst, src, params.copy_format);
-      break;
-    default:
-      break;
+      switch (params.efb_format)
+      {
+      case PixelFormat::RGBA6_Z24:
+        EncodeRGBA6(dst, src, params.copy_format, params.yuv);
+        break;
+      case PixelFormat::RGB8_Z24:
+        EncodeRGB8(dst, src, params.copy_format, params.yuv);
+        break;
+      case PixelFormat::RGB565_Z16:
+        EncodeRGB8(dst, src, params.copy_format, params.yuv);
+        break;
+      case PixelFormat::Z24:
+        EncodeZ24(dst, src, params.copy_format);
+        break;
+      default:
+        break;
+      }
     }
-  }
+    s_row_count = 1;
+  };
+  Rasterizer::RunParallel(encode_rows);
 }
 }  // namespace
 
