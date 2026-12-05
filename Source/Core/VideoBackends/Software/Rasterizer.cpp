@@ -235,6 +235,9 @@ static constexpr int MAX_LANES = 96;
 // Unclaimed lanes with work above which a worker wakes up all sleeping workers.
 static constexpr int WAKE_ALL_LANES = 4;
 static constexpr u64 JOB_RING_SIZE = 8192;
+// Jobs queued before they're made visible to the workers (all queued jobs are made visible at the
+// end of each batch and before waiting for the workers).
+static constexpr u64 PUBLISH_JOBS = 8;
 static constexpr u64 BATCH_RING_SIZE = 256;
 
 namespace
@@ -289,6 +292,8 @@ private:
   void WaitForWorkers(u64 target);
   void MergeCarryState();
   void WakeSleepers();
+  // Makes jobs queued so far visible to the workers.
+  void PublishWrite();
   RasterContext& MainContext() { return *m_contexts[0]; }
 
   std::vector<std::unique_ptr<RasterContext>> m_contexts;  // [0] is the GPU thread's, then lanes
@@ -308,6 +313,7 @@ private:
   u64 m_job_order = 0;
   u64 m_write_local = 0;
   u64 m_last_notify = 0;
+  u64 m_write_published = 0;  // last value stored to m_write
   u64 m_known_done = 0;  // every lane has processed at least this many jobs
 
   alignas(64) std::atomic<u64> m_write{0};
@@ -357,6 +363,7 @@ void RasterThreadPool::Start(int num_workers)
   m_write.store(0);
   m_write_local = 0;
   m_last_notify = 0;
+  m_write_published = 0;
   m_known_done = 0;
   m_next_batch = 0;
   m_job_order = 0;
@@ -478,14 +485,26 @@ void RasterThreadPool::PublishJob()
 
   m_unmerged.store(true, std::memory_order_relaxed);
   m_write_local++;
-  m_write.store(m_write_local, std::memory_order_seq_cst);
+  // Idle workers poll m_write, so publish jobs in small groups to keep the GPU thread from
+  // fighting over that cache line for every triangle.
+  if (m_write_local - m_write_published >= PUBLISH_JOBS)
+    PublishWrite();
   // Waking up sleeping workers is a system call, so don't do it for every triangle.
   if (m_write_local - m_last_notify >= 64)
     WakeSleepers();
 }
 
+void RasterThreadPool::PublishWrite()
+{
+  if (m_write_published == m_write_local)
+    return;
+  m_write_published = m_write_local;
+  m_write.store(m_write_local, std::memory_order_seq_cst);
+}
+
 void RasterThreadPool::WakeSleepers()
 {
+  PublishWrite();
   m_last_notify = m_write_local;
   // Wake up a single worker: waking up all of them costs a system call per thread on the GPU
   // thread. Woken workers wake up more workers if there's enough work (see WakeAnotherIfNeeded).
@@ -595,9 +614,21 @@ void RasterThreadPool::WorkerMain(int worker_index)
   const int first_lane = worker_index * num_lanes / m_num_workers;
 
   int spin = 0;
+  // m_write when this worker last looked at all lanes without finding work to do.
+  u64 idle_write = ~u64(0);
   while (!m_quit.load(std::memory_order_acquire))
   {
     const u64 write = m_write.load(std::memory_order_acquire);
+
+    // Looking at the lanes reads cache lines that other threads write, so while idle, only look
+    // again once more jobs have been queued (and once in a while, in case a lane was released
+    // with work left).
+    if (write == idle_write && (spin & 255) != 0)
+    {
+      spin++;
+      SpinPause();
+      continue;
+    }
 
     bool did_work = false;
     for (int i = 0; i < num_lanes; i++)
@@ -619,12 +650,14 @@ void RasterThreadPool::WorkerMain(int worker_index)
     if (did_work)
     {
       spin = 0;
+      idle_write = ~u64(0);
       continue;
     }
+    idle_write = write;
 
     // Nothing to do (or all lanes with work left are being handled by other workers). Spin for a
     // while, since more work usually follows quickly, then sleep until more jobs are queued.
-    if (spin++ < 8192)
+    if (spin++ < 1024)
     {
       SpinPause();
       continue;
@@ -685,9 +718,16 @@ void RasterThreadPool::ProcessLane(int lane_index, u64 write)
       }
       ctx.job = &job;
       RunJob(ctx, lane_index, num_lanes);
+      lane.read.store(read + 1, std::memory_order_release);
     }
-    lane.read.store(read + 1, std::memory_order_release);
+    else if ((read & 63) == 63)
+    {
+      // Every other thread polls the lane positions, so only publish progress over skipped jobs
+      // once in a while.
+      lane.read.store(read + 1, std::memory_order_release);
+    }
   }
+  lane.read.store(read, std::memory_order_release);
 
   // Wake up the GPU thread if it's waiting for this lane.
   std::atomic_thread_fence(std::memory_order_seq_cst);
