@@ -1485,6 +1485,7 @@ void Encode(AbstractStagingTexture* dst, const EFBCopyParams& params, u32 native
   // a width of 2560. When we copy the texture back later on, it'll use the tightly packed stride.
   ASSERT(memory_stride <= (dst->GetConfig().width * dst->GetTexelSize()));
   static_cast<SW::SWStagingTexture*>(dst)->SetMapStride(memory_stride);
+  EfbInterface::BenchOnCopy(params.copy_format == EFBCopyFormat::XFB);  // BENCH-ONLY
 
   if (params.copy_format == EFBCopyFormat::XFB)
   {

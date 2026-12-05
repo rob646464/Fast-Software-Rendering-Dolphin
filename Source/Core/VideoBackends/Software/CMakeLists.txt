@@ -37,6 +37,8 @@ target_link_libraries(videosoftware
 PUBLIC
   common
   videocommon
+PRIVATE
+  xxhash::xxhash  # BENCH-ONLY
 )
 
 if(MSVC)
