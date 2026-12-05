@@ -23,6 +23,9 @@
 
 #include "Core/Config/GraphicsSettings.h"
 
+#include "Core/System.h"
+
+#include "VideoBackends/Software/BatchState.h"
 #include "VideoBackends/Software/NativeVertexFormat.h"
 #include "VideoBackends/Software/SWBoundingBox.h"
 #include "VideoBackends/Software/SWEfbInterface.h"
@@ -31,6 +34,7 @@
 #include "VideoCommon/BPFunctions.h"
 #include "VideoCommon/BPMemory.h"
 #include "VideoCommon/PerfQueryBase.h"
+#include "VideoCommon/PixelShaderManager.h"
 #include "VideoCommon/Statistics.h"
 #include "VideoCommon/VideoCommon.h"
 #include "VideoCommon/XFMemory.h"
@@ -110,13 +114,22 @@ struct Slope
   }
 };
 
-// Everything needed to rasterize one triangle against one scissor rectangle. Triangles are set up
-// on the GPU thread and then rasterized by one or more threads, each of which only touches the
-// pixel rows that it owns (in the spirit of PCSX2's GSRasterizerList). Since all pixels of a given
-// row are always processed by the same thread, in submission order, the result is identical to
-// rasterizing everything on a single thread.
+// Everything needed to rasterize one triangle against one scissor rectangle.
+//
+// Like PCSX2's software renderer, triangles are set up on the GPU thread and then rasterized by
+// worker threads, each of which owns interleaved bands of pixel rows. Rasterization is deferred:
+// the GPU thread queues triangles (along with a snapshot of the GPU state of their batch) and moves
+// on, and only waits for the workers when something needs to look at the results (EFB copies,
+// clears and peeks, bounding box and perf query reads). Since every pixel row is always processed
+// by the same thread, in submission order, the results are identical to rasterizing everything on
+// a single thread.
 struct TriangleJob
 {
+  const BatchState* state;
+  u64 batch_id;
+  // Position of this triangle in submission order (for MergeCarryState)
+  u64 order;
+
   Slope ZSlope;
   Slope WSlope;
   Slope ColorSlopes[2][4];
@@ -139,7 +152,7 @@ struct RasterContext
   Tev tev;
   RasterBlock rasterBlock;
   const TriangleJob* job = nullptr;
-  u32 job_index = 0;
+  u64 batch_id = ~u64(0);
 
   // Position (in the order a single thread would process them) of the last pixel that updated
   // the Tev state, and of the last 2x2 block that updated rasterBlock. Used to work out which
@@ -148,73 +161,30 @@ struct RasterContext
   u64 last_block_key = 0;
 };
 
-static inline u64 GetOrderKey(u32 job_index, s32 x, s32 y)
+static inline u64 GetOrderKey(u64 job_order, s32 x, s32 y)
 {
   // Blocks are processed in row-major order, then pixels within a block in row-major order.
-  // Keys start at 1 so that 0 means "nothing processed".
-  return (u64(job_index + 1) << 32) | (u64(y >> 1) << 12) | (u64(x >> 1) << 2) |
-         (u64(y & 1) << 1) | u64(x & 1);
+  // Keys start at 1 << 20 so that 0 means "nothing processed".
+  return ((job_order + 1) << 20) | (u64(y >> 1) << 11) | (u64(x >> 1) << 2) | (u64(y & 1) << 1) |
+         u64(x & 1);
 }
+static_assert(EFB_WIDTH / 2 <= (1 << 9) && EFB_HEIGHT / 2 <= (1 << 9));
 
 // Main-thread triangle setup state. Only ZSlope persists between triangles (for zfreeze).
 static Slope ZSlope;
 
 static std::vector<BPFunctions::ScissorRect> scissors;
 
-// Rows are grouped into bands of 2^BAND_SHIFT rows; band i is owned by thread (i % num_threads).
+// Rows are grouped into bands of 2^BAND_SHIFT rows; band i is owned by worker (i % num_workers).
 // Bands must contain an even number of rows, since pixels are processed in 2x2 blocks.
 static constexpr int BAND_SHIFT = 3;
 static_assert(BAND_SHIFT >= 1);
 
-// Rasterizing a small batch isn't worth waking up the worker threads for.
-static constexpr u64 MIN_PIXELS_FOR_THREADING = 2048;
-
-static constexpr size_t MAX_JOBS_PER_FLUSH = 4096;
+static constexpr u64 JOB_RING_SIZE = 8192;
+static constexpr u64 BATCH_RING_SIZE = 256;
 
 namespace
 {
-class RasterThreadPool
-{
-public:
-  void Start(int num_threads);
-  void Stop();
-
-  int GetNumThreads() const { return static_cast<int>(m_contexts.size()); }
-  RasterContext& GetContext(int i) { return *m_contexts[i]; }
-
-  // When set, batches are rasterized on a single thread in submission order.
-  void SetForceSingleThread(bool force) { m_force_single_thread = force; }
-
-  TriangleJob& AllocateJob();
-  void PublishJob(u64 estimated_pixels);
-  // Rasterizes all published jobs and waits until all threads are done.
-  void Flush();
-
-private:
-  void WorkerMain(int thread_index);
-  void RunJobs(int thread_index, int num_bands_threads, u32 begin, u32 end);
-  void WakeWorkers();
-  void MergeCarryState();
-
-  std::vector<std::unique_ptr<RasterContext>> m_contexts;
-  std::vector<std::thread> m_threads;
-  std::unique_ptr<TriangleJob[]> m_jobs;
-
-  u32 m_num_jobs = 0;  // Main thread's copy of m_published
-  u64 m_pending_pixels = 0;
-  bool m_workers_awake = false;
-  bool m_force_single_thread = false;
-
-  // Incremented every time the workers are woken up for a new set of jobs.
-  alignas(64) std::atomic<u32> m_generation{0};
-  alignas(64) std::atomic<u32> m_published{0};
-  alignas(64) std::atomic<bool> m_closed{false};
-  alignas(64) std::atomic<u32> m_running{0};
-  alignas(64) std::atomic<bool> m_quit{false};
-};
-
-RasterThreadPool s_pool;
-
 inline void SpinPause()
 {
 #if defined(_M_X86_64)
@@ -223,141 +193,251 @@ inline void SpinPause()
   __asm__ __volatile__("yield");
 #endif
 }
+
+class RasterThreadPool
+{
+public:
+  void Start(int num_workers);
+  void Stop();
+
+  // Returns the state slot for a new batch; the caller fills it in, then calls SubmitBatch.
+  BatchState& AllocateBatch();
+  void SubmitBatch();
+  void EndBatch();
+
+  TriangleJob& AllocateJob();
+  void PublishJob();
+
+  // Waits until all queued triangles have been rasterized and folds the per-thread counters into
+  // the global state. Must be called on the GPU thread.
+  void Sync();
+  // Waits until all triangles queued so far have been rasterized. May be called from any thread.
+  void WaitForIdle();
+
+  bool HasUnmergedWork() const { return m_unmerged.load(std::memory_order_acquire); }
+
+private:
+  struct alignas(64) Worker
+  {
+    std::thread thread;
+    std::atomic<u64> read{0};
+  };
+
+  void WorkerMain(int worker_index);
+  void WaitForWorkers(u64 target);
+  void MergeCarryState();
+  void WakeSleepers();
+  RasterContext& MainContext() { return *m_contexts[0]; }
+
+  std::vector<std::unique_ptr<RasterContext>> m_contexts;  // [0] is the GPU thread's
+  std::vector<std::unique_ptr<Worker>> m_workers;
+  std::unique_ptr<TriangleJob[]> m_jobs;
+  std::unique_ptr<BatchState[]> m_batches;
+  std::unique_ptr<u64[]> m_batch_job_end;  // m_write after the last job of each batch slot
+
+  // GPU thread state
+  u64 m_next_batch = 0;
+  BatchState* m_current_batch = nullptr;
+  u64 m_current_batch_id = 0;
+  bool m_direct = true;  // rasterize jobs right away on the GPU thread
+  u64 m_job_order = 0;
+  u64 m_write_local = 0;
+  u64 m_last_notify = 0;
+
+  alignas(64) std::atomic<u64> m_write{0};
+  alignas(64) std::atomic<u32> m_sleepers{0};
+  alignas(64) std::atomic<u64> m_wait_target{~u64(0)};
+  std::atomic<bool> m_quit{false};
+  std::atomic<bool> m_unmerged{false};
+};
+
+RasterThreadPool s_pool;
 }  // namespace
 
-static void RasterizeTriangle(RasterContext& ctx, int thread_index, int num_threads);
+static void RasterizeTriangle(RasterContext& ctx, int band_index, int num_bands);
 static void MergeThreadCounters(RasterContext& ctx);
+static bool BatchReadsCarriedState(const BPMemory& bp);
 
-void RasterThreadPool::Start(int num_threads)
+void RasterThreadPool::Start(int num_workers)
 {
   Stop();
 
-  m_jobs = std::make_unique<TriangleJob[]>(MAX_JOBS_PER_FLUSH);
+  m_jobs = std::make_unique<TriangleJob[]>(JOB_RING_SIZE);
+  m_batches = std::make_unique<BatchState[]>(BATCH_RING_SIZE);
+  m_batch_job_end = std::make_unique<u64[]>(BATCH_RING_SIZE);
   m_contexts.clear();
-  for (int i = 0; i < num_threads; i++)
+  for (int i = 0; i < num_workers + 1; i++)
     m_contexts.push_back(std::make_unique<RasterContext>());
 
   m_quit.store(false);
-  m_generation.store(0);
-  m_published.store(0);
-  m_closed.store(false);
-  m_running.store(0);
-  m_num_jobs = 0;
-  m_pending_pixels = 0;
-  m_workers_awake = false;
+  m_write.store(0);
+  m_write_local = 0;
+  m_last_notify = 0;
+  m_next_batch = 0;
+  m_job_order = 0;
+  m_current_batch = nullptr;
+  m_direct = true;
 
-  for (int i = 1; i < num_threads; i++)
-    m_threads.emplace_back(&RasterThreadPool::WorkerMain, this, i);
+  for (int i = 0; i < num_workers; i++)
+    m_workers.push_back(std::make_unique<Worker>());
+  for (int i = 0; i < num_workers; i++)
+    m_workers[i]->thread = std::thread(&RasterThreadPool::WorkerMain, this, i);
 }
 
 void RasterThreadPool::Stop()
 {
-  if (!m_threads.empty())
+  if (!m_contexts.empty())
+    Sync();
+
+  if (!m_workers.empty())
   {
-    m_quit.store(true, std::memory_order_release);
-    m_generation.fetch_add(1, std::memory_order_release);
-    m_generation.notify_all();
-    for (std::thread& thread : m_threads)
-      thread.join();
-    m_threads.clear();
+    // Change m_write so that sleeping workers wake up; they check m_quit before looking at jobs.
+    m_quit.store(true, std::memory_order_seq_cst);
+    m_write.fetch_add(1, std::memory_order_seq_cst);
+    m_write.notify_all();
+    for (auto& worker : m_workers)
+      worker->thread.join();
+    m_workers.clear();
   }
+}
+
+BatchState& RasterThreadPool::AllocateBatch()
+{
+  const u64 slot = m_next_batch % BATCH_RING_SIZE;
+  // Wait until the workers are done with the batch that used this slot before.
+  if (!m_workers.empty())
+    WaitForWorkers(m_batch_job_end[slot]);
+  m_current_batch = &m_batches[slot];
+  m_current_batch_id = m_next_batch++;
+  return *m_current_batch;
+}
+
+void RasterThreadPool::SubmitBatch()
+{
+  if (m_workers.empty())
+  {
+    m_direct = true;
+  }
+  else if (m_current_batch->reads_carried_state)
+  {
+    // Rasterize this batch right here, in order, starting from the per-pixel state that a
+    // single-threaded rasterizer would have.
+    Sync();
+    MergeCarryState();
+    m_direct = true;
+  }
+  else
+  {
+    m_direct = false;
+  }
+}
+
+void RasterThreadPool::EndBatch()
+{
+  m_batch_job_end[m_current_batch_id % BATCH_RING_SIZE] = m_write_local;
+  if (!m_direct)
+    WakeSleepers();
 }
 
 TriangleJob& RasterThreadPool::AllocateJob()
 {
-  if (m_num_jobs == MAX_JOBS_PER_FLUSH)
-    Flush();
-  return m_jobs[m_num_jobs];
+  if (m_direct)
+    return m_jobs[0];
+
+  // Wait for a free slot in the ring.
+  if (m_write_local >= JOB_RING_SIZE)
+    WaitForWorkers(m_write_local - JOB_RING_SIZE + 1);
+  return m_jobs[m_write_local % JOB_RING_SIZE];
 }
 
-void RasterThreadPool::PublishJob(u64 estimated_pixels)
+void RasterThreadPool::PublishJob()
 {
-  m_num_jobs++;
-  if (m_workers_awake)
+  TriangleJob& job = m_direct ? m_jobs[0] : m_jobs[m_write_local % JOB_RING_SIZE];
+  job.state = m_current_batch;
+  job.batch_id = m_current_batch_id;
+  job.order = m_job_order++;
+
+  if (m_direct)
   {
-    m_published.store(m_num_jobs, std::memory_order_release);
-    return;
-  }
-
-  m_pending_pixels += estimated_pixels;
-  if (m_pending_pixels >= MIN_PIXELS_FOR_THREADING && m_threads.size() > 0 &&
-      !m_force_single_thread)
-  {
-    WakeWorkers();
-  }
-}
-
-void RasterThreadPool::WakeWorkers()
-{
-  m_workers_awake = true;
-  m_closed.store(false, std::memory_order_relaxed);
-  m_published.store(m_num_jobs, std::memory_order_relaxed);
-  m_running.store(static_cast<u32>(m_threads.size()), std::memory_order_relaxed);
-  m_generation.fetch_add(1, std::memory_order_release);
-  m_generation.notify_all();
-}
-
-void RasterThreadPool::Flush()
-{
-  if (m_num_jobs == 0)
-    return;
-
-  if (m_workers_awake)
-  {
-    m_published.store(m_num_jobs, std::memory_order_release);
-    m_closed.store(true, std::memory_order_release);
-
-    RunJobs(0, GetNumThreads(), 0, m_num_jobs);
-
-    // Wait for the workers to finish.
-    for (int spin = 0; m_running.load(std::memory_order_acquire) != 0; spin++)
+    RasterContext& ctx = MainContext();
+    if (ctx.batch_id != job.batch_id)
     {
-      if (spin < 4096)
+      ctx.tev.SetBatchState(*job.state);
+      ctx.batch_id = job.batch_id;
+    }
+    ctx.job = &job;
+    RasterizeTriangle(ctx, 0, 1);
+    m_unmerged.store(true, std::memory_order_release);
+    return;
+  }
+
+  m_unmerged.store(true, std::memory_order_relaxed);
+  m_write_local++;
+  m_write.store(m_write_local, std::memory_order_seq_cst);
+  // Waking up sleeping workers is a system call, so don't do it for every triangle.
+  if (m_write_local - m_last_notify >= 64)
+    WakeSleepers();
+}
+
+void RasterThreadPool::WakeSleepers()
+{
+  m_last_notify = m_write_local;
+  if (m_sleepers.load(std::memory_order_seq_cst) != 0)
+    m_write.notify_all();
+}
+
+void RasterThreadPool::WaitForWorkers(u64 target)
+{
+  WakeSleepers();
+  for (auto& worker : m_workers)
+  {
+    for (int spin = 0; worker->read.load(std::memory_order_acquire) < target; spin++)
+    {
+      if (spin < 2048)
       {
         SpinPause();
+        continue;
       }
-      else
-      {
-        const u32 running = m_running.load(std::memory_order_acquire);
-        if (running != 0)
-          m_running.wait(running, std::memory_order_acquire);
-      }
+      // Sleep until the worker reaches the target.
+      m_wait_target.store(target, std::memory_order_seq_cst);
+      const u64 read = worker->read.load(std::memory_order_seq_cst);
+      if (read < target)
+        worker->read.wait(read, std::memory_order_acquire);
     }
-
-    MergeCarryState();
   }
-  else
-  {
-    // Not enough work to bother the other threads; do everything on this one.
-    RunJobs(0, 1, 0, m_num_jobs);
-  }
-
-  for (auto& context : m_contexts)
-  {
-    MergeThreadCounters(*context);
-    context->last_tev_key = 0;
-    context->last_block_key = 0;
-  }
-
-  m_num_jobs = 0;
-  m_pending_pixels = 0;
-  m_workers_awake = false;
+  m_wait_target.store(~u64(0), std::memory_order_relaxed);
 }
 
-void RasterThreadPool::RunJobs(int thread_index, int num_band_threads, u32 begin, u32 end)
+void RasterThreadPool::WaitForIdle()
 {
-  RasterContext& ctx = *m_contexts[thread_index];
-  for (u32 i = begin; i < end; i++)
+  const u64 target = m_write.load(std::memory_order_acquire);
+  for (auto& worker : m_workers)
   {
-    ctx.job = &m_jobs[i];
-    ctx.job_index = i;
-    RasterizeTriangle(ctx, thread_index, num_band_threads);
+    for (int spin = 0; worker->read.load(std::memory_order_acquire) < target; spin++)
+    {
+      if (spin < 2048)
+        SpinPause();
+      else
+        std::this_thread::yield();
+    }
   }
 }
 
-// After a multithreaded flush, make context 0 hold the per-pixel state that it would hold had
-// it processed every pixel itself, for batches that end up depending on it (see
-// BatchReadsCarriedState).
+void RasterThreadPool::Sync()
+{
+  if (!m_workers.empty())
+    WaitForWorkers(m_write_local);
+
+  if (m_unmerged.load(std::memory_order_acquire))
+  {
+    for (auto& context : m_contexts)
+      MergeThreadCounters(*context);
+    m_unmerged.store(false, std::memory_order_release);
+  }
+}
+
+// Make the GPU thread's context hold the per-pixel state that it would hold had it processed
+// every pixel itself (see BatchReadsCarriedState). Workers must be idle.
 void RasterThreadPool::MergeCarryState()
 {
   RasterContext* last_tev = nullptr;
@@ -373,61 +453,75 @@ void RasterThreadPool::MergeCarryState()
     }
   }
 
-  RasterContext& main_context = *m_contexts[0];
+  RasterContext& main_context = MainContext();
   if (last_tev && last_tev != &main_context)
+  {
     main_context.tev.CopyCarryStateFrom(last_tev->tev);
+    main_context.last_tev_key = last_tev->last_tev_key;
+  }
   if (last_block && last_block != &main_context)
+  {
     main_context.rasterBlock = last_block->rasterBlock;
+    main_context.last_block_key = last_block->last_block_key;
+  }
 }
 
-void RasterThreadPool::WorkerMain(int thread_index)
+void RasterThreadPool::WorkerMain(int worker_index)
 {
-  Common::SetCurrentThreadName(fmt::format("SW Rasterizer {}", thread_index).c_str());
+  Common::SetCurrentThreadName(fmt::format("SW Rasterizer {}", worker_index).c_str());
 
-  u32 last_generation = 0;
-  const int num_threads = GetNumThreads();
+  Worker& worker = *m_workers[worker_index];
+  RasterContext& ctx = *m_contexts[worker_index + 1];
+  const int num_bands = static_cast<int>(m_workers.size());
 
+  u64 read = 0;
   while (true)
   {
-    // Wait for work. Spin for a while first, since batches tend to come in quick succession.
-    u32 generation;
-    for (int spin = 0;; spin++)
+    u64 write = m_write.load(std::memory_order_acquire);
+    if (read == write)
     {
-      generation = m_generation.load(std::memory_order_acquire);
-      if (generation != last_generation)
-        break;
-      if (spin < 16384)
-        SpinPause();
-      else
-        m_generation.wait(last_generation, std::memory_order_acquire);
+      // Nothing to do. Spin for a while, since more work usually follows quickly, then sleep.
+      for (int spin = 0; read == write; spin++)
+      {
+        if (m_quit.load(std::memory_order_acquire))
+          return;
+        if (spin < 8192)
+        {
+          SpinPause();
+        }
+        else
+        {
+          m_sleepers.fetch_add(1, std::memory_order_seq_cst);
+          if (m_write.load(std::memory_order_seq_cst) == read &&
+              !m_quit.load(std::memory_order_seq_cst))
+          {
+            m_write.wait(read, std::memory_order_acquire);
+          }
+          m_sleepers.fetch_sub(1, std::memory_order_seq_cst);
+          spin = 0;
+        }
+        write = m_write.load(std::memory_order_acquire);
+      }
     }
-    last_generation = generation;
 
     if (m_quit.load(std::memory_order_acquire))
       return;
 
-    u32 done = 0;
-    while (true)
+    for (; read < write; read++)
     {
-      const bool closed = m_closed.load(std::memory_order_acquire);
-      const u32 published = m_published.load(std::memory_order_acquire);
-      if (done < published)
+      const TriangleJob& job = m_jobs[read % JOB_RING_SIZE];
+      if (ctx.batch_id != job.batch_id)
       {
-        RunJobs(thread_index, num_threads, done, published);
-        done = published;
+        ctx.tev.SetBatchState(*job.state);
+        ctx.batch_id = job.batch_id;
       }
-      else if (closed)
-      {
-        break;
-      }
-      else
-      {
-        SpinPause();
-      }
-    }
+      ctx.job = &job;
+      RasterizeTriangle(ctx, worker_index, num_bands);
 
-    if (m_running.fetch_sub(1, std::memory_order_acq_rel) == 1)
-      m_running.notify_one();
+      worker.read.store(read + 1, std::memory_order_seq_cst);
+      if (read + 1 >= m_wait_target.load(std::memory_order_seq_cst))
+        worker.read.notify_all();
+    }
   }
 }
 
@@ -437,11 +531,12 @@ void Init()
   // needs to be set to an (untested) default value.
   ZSlope = Slope();
 
+  // The GPU thread sets up triangles; the remaining threads rasterize them.
   int num_threads = Config::Get(Config::GFX_SW_RASTERIZER_THREADS);
   if (num_threads <= 0)
     num_threads = std::max(1, static_cast<int>(std::thread::hardware_concurrency()) - 1);
   num_threads = std::clamp(num_threads, 1, 64);
-  s_pool.Start(num_threads);
+  s_pool.Start(num_threads == 1 ? 0 : num_threads);
 }
 
 void Shutdown()
@@ -450,15 +545,30 @@ void Shutdown()
   TextureSampler::ClearCache();
 }
 
-// Returns true if, with the current GPU state, a pixel may read Tev or raster block state that it
+void Sync()
+{
+  s_pool.Sync();
+}
+
+void WaitForIdle()
+{
+  s_pool.WaitForIdle();
+}
+
+bool HasUnmergedWork()
+{
+  return s_pool.HasUnmergedWork();
+}
+
+// Returns true if, with the given GPU state, a pixel may read Tev or raster block state that it
 // didn't set itself, i.e. state left over from whichever pixel was drawn before it. Such batches
 // have to be rasterized on a single thread, in order, to give the same results.
-static bool BatchReadsCarriedState()
+static bool BatchReadsCarriedState(const BPMemory& bp)
 {
-  const u32 num_tex_gens = bpmem.genMode.numtexgens;
-  const u32 num_color_chans = bpmem.genMode.numcolchans;
-  const u32 num_ind_stages = bpmem.genMode.numindstages;
-  const u32 num_tev_stages = bpmem.genMode.numtevstages + 1;
+  const u32 num_tex_gens = bp.genMode.numtexgens;
+  const u32 num_color_chans = bp.genMode.numcolchans;
+  const u32 num_ind_stages = bp.genMode.numindstages;
+  const u32 num_tev_stages = bp.genMode.numtevstages + 1;
 
   // Indirect stages sample using Uv[0] when there are no tex gens, and compute the LOD from the
   // raster block's coordinates for the given tex coord.
@@ -466,7 +576,7 @@ static bool BatchReadsCarriedState()
     return true;
   for (u32 i = 0; i < num_ind_stages; i++)
   {
-    if (bpmem.tevindref.getTexCoord(i) >= num_tex_gens)
+    if (bp.tevindref.getTexCoord(i) >= num_tex_gens)
       return true;
   }
 
@@ -474,10 +584,10 @@ static bool BatchReadsCarriedState()
   for (u32 stage = 0; stage < num_tev_stages; stage++)
   {
     const int odd = stage & 1;
-    const TwoTevStageOrders& order = bpmem.tevorders[stage >> 1];
-    const TevStageCombiner::ColorCombiner& cc = bpmem.combiners[stage].colorC;
-    const TevStageCombiner::AlphaCombiner& ac = bpmem.combiners[stage].alphaC;
-    const TevStageIndirect& indirect = bpmem.tevind[stage];
+    const TwoTevStageOrders& order = bp.tevorders[stage >> 1];
+    const TevStageCombiner::ColorCombiner& cc = bp.combiners[stage].colorC;
+    const TevStageCombiner::AlphaCombiner& ac = bp.combiners[stage].alphaC;
+    const TevStageIndirect& indirect = bp.tevind[stage];
 
     // Indirect(): reads the indirect texture of stage bt, and bails out early on invalid values.
     if (indirect.matrix_id.Value() > IndMtxId::T)
@@ -520,7 +630,7 @@ static bool BatchReadsCarriedState()
   }
 
   // Z textures use the raw color of the last sampled texture.
-  if (bpmem.ztex2.op != ZTexOp::Disabled && !tex_color_set)
+  if (bp.ztex2.op != ZTexOp::Disabled && !tex_color_set)
     return true;
 
   return false;
@@ -528,17 +638,29 @@ static bool BatchReadsCarriedState()
 
 void BeginBatch()
 {
-  TextureSampler::BeginBatch();
+  // The texture cache can only be trimmed while no queued batch refers to it.
+  if (TextureSampler::NeedsEviction())
+  {
+    s_pool.Sync();
+    TextureSampler::Evict();
+  }
 
-  s_pool.SetForceSingleThread(BatchReadsCarriedState());
+  BatchState& state = s_pool.AllocateBatch();
 
-  for (int i = 0; i < s_pool.GetNumThreads(); i++)
-    s_pool.GetContext(i).tev.SetKonstColors();
+  auto& pixel_shader_manager = Core::System::GetInstance().GetPixelShaderManager();
+  std::memcpy(static_cast<void*>(&state.bp), &bpmem, sizeof(BPMemory));
+  state.colors = pixel_shader_manager.constants.colors;
+  state.kcolors = pixel_shader_manager.constants.kcolors;
+  state.viewport_wd = xfmem.viewport.wd;
+  state.reads_carried_state = BatchReadsCarriedState(state.bp);
+  TextureSampler::ResolveTextures(state);
+
+  s_pool.SubmitBatch();
 }
 
 void EndBatch()
 {
-  s_pool.Flush();
+  s_pool.EndBatch();
 }
 
 static void MergeThreadCounters(RasterContext& ctx)
@@ -602,16 +724,18 @@ static void Draw(RasterContext& ctx, s32 x, s32 y, s32 xi, s32 yi)
 
   tev.counters.rasterized_pixels++;
 
+  const BPMemory& bp = job.state->bp;
+
   s32 z = (s32)std::clamp<float>(job.ZSlope.GetValue(x, y), 0.0f, 16777215.0f);
 
-  if (bpmem.GetEmulatedZ() == EmulatedZ::Early)
+  if (bp.GetEmulatedZ() == EmulatedZ::Early)
   {
     // TODO: Test if perf regs are incremented even if test is disabled
     tev.IncPerfCounterQuadCount(PQ_ZCOMP_INPUT_ZCOMPLOC);
-    if (bpmem.zmode.test_enable)
+    if (bp.zmode.test_enable)
     {
       // early z
-      if (!EfbInterface::ZCompare(x, y, z))
+      if (!EfbInterface::ZCompare(bp, x, y, z))
         return;
     }
     tev.IncPerfCounterQuadCount(PQ_ZCOMP_OUTPUT_ZCOMPLOC);
@@ -619,14 +743,14 @@ static void Draw(RasterContext& ctx, s32 x, s32 y, s32 xi, s32 yi)
 
   RasterBlockPixel& pixel = rasterBlock.Pixel[xi][yi];
 
-  ctx.last_tev_key = GetOrderKey(ctx.job_index, x, y);
+  ctx.last_tev_key = GetOrderKey(job.order, x, y);
 
   tev.Position[0] = x;
   tev.Position[1] = y;
   tev.Position[2] = z;
 
   //  colors
-  for (unsigned int i = 0; i < bpmem.genMode.numcolchans; i++)
+  for (unsigned int i = 0; i < bp.genMode.numcolchans; i++)
   {
     for (int comp = 0; comp < 4; comp++)
     {
@@ -636,20 +760,20 @@ static void Draw(RasterContext& ctx, s32 x, s32 y, s32 xi, s32 yi)
   }
 
   // tex coords
-  for (unsigned int i = 0; i < bpmem.genMode.numtexgens; i++)
+  for (unsigned int i = 0; i < bp.genMode.numtexgens; i++)
   {
     // multiply by 128 because TEV stores UVs as s17.7
     tev.Uv[i].s = (s32)(pixel.Uv[i][0] * 128);
     tev.Uv[i].t = (s32)(pixel.Uv[i][1] * 128);
   }
 
-  for (unsigned int i = 0; i < bpmem.genMode.numindstages; i++)
+  for (unsigned int i = 0; i < bp.genMode.numindstages; i++)
   {
     tev.IndirectLod[i] = rasterBlock.IndirectLod[i];
     tev.IndirectLinear[i] = rasterBlock.IndirectLinear[i];
   }
 
-  for (unsigned int i = 0; i <= bpmem.genMode.numtevstages; i++)
+  for (unsigned int i = 0; i <= bp.genMode.numtevstages; i++)
   {
     tev.TextureLod[i] = rasterBlock.TextureLod[i];
     tev.TextureLinear[i] = rasterBlock.TextureLinear[i];
@@ -658,10 +782,10 @@ static void Draw(RasterContext& ctx, s32 x, s32 y, s32 xi, s32 yi)
   tev.Draw();
 }
 
-static inline void CalculateLOD(const RasterBlock& rasterBlock, s32* lodp, bool* linear, u32 texmap,
-                                u32 texcoord)
+static inline void CalculateLOD(const BPMemory& bp, const RasterBlock& rasterBlock, s32* lodp,
+                                bool* linear, u32 texmap, u32 texcoord)
 {
-  auto texUnit = bpmem.tex.GetUnit(texmap);
+  auto texUnit = bp.tex.GetUnit(texmap);
 
   // LOD calculation requires data from the texture mode for bias, etc.
   // it does not seem to use the actual texture size
@@ -715,7 +839,8 @@ static void BuildBlock(RasterContext& ctx, s32 blockX, s32 blockY)
   const TriangleJob& job = *ctx.job;
   RasterBlock& rasterBlock = ctx.rasterBlock;
 
-  ctx.last_block_key = GetOrderKey(ctx.job_index, blockX, blockY);
+  ctx.last_block_key = GetOrderKey(job.order, blockX, blockY);
+  const BPMemory& bp = job.state->bp;
 
   for (s32 yi = 0; yi < BLOCK_SIZE; yi++)
   {
@@ -730,7 +855,7 @@ static void BuildBlock(RasterContext& ctx, s32 blockX, s32 blockY)
       pixel.InvW = invW;
 
       // tex coords
-      for (unsigned int i = 0; i < bpmem.genMode.numtexgens; i++)
+      for (unsigned int i = 0; i < bp.genMode.numtexgens; i++)
       {
         float projection = invW;
         float q = job.TexSlopes[i][2].GetValue(x, y) * invW;
@@ -743,25 +868,25 @@ static void BuildBlock(RasterContext& ctx, s32 blockX, s32 blockY)
     }
   }
 
-  for (unsigned int i = 0; i < bpmem.genMode.numindstages; i++)
+  for (unsigned int i = 0; i < bp.genMode.numindstages; i++)
   {
-    u32 texmap = bpmem.tevindref.getTexMap(i);
-    u32 texcoord = bpmem.tevindref.getTexCoord(i);
+    u32 texmap = bp.tevindref.getTexMap(i);
+    u32 texcoord = bp.tevindref.getTexCoord(i);
 
-    CalculateLOD(rasterBlock, &rasterBlock.IndirectLod[i], &rasterBlock.IndirectLinear[i], texmap,
+    CalculateLOD(bp, rasterBlock, &rasterBlock.IndirectLod[i], &rasterBlock.IndirectLinear[i], texmap,
                  texcoord);
   }
 
-  for (unsigned int i = 0; i <= bpmem.genMode.numtevstages; i++)
+  for (unsigned int i = 0; i <= bp.genMode.numtevstages; i++)
   {
     int stageOdd = i & 1;
-    const TwoTevStageOrders& order = bpmem.tevorders[i >> 1];
+    const TwoTevStageOrders& order = bp.tevorders[i >> 1];
     if (order.getEnable(stageOdd))
     {
       u32 texmap = order.getTexMap(stageOdd);
       u32 texcoord = order.getTexCoord(stageOdd);
 
-      CalculateLOD(rasterBlock, &rasterBlock.TextureLod[i], &rasterBlock.TextureLinear[i], texmap,
+      CalculateLOD(bp, rasterBlock, &rasterBlock.TextureLod[i], &rasterBlock.TextureLinear[i], texmap,
                    texcoord);
     }
   }
@@ -895,7 +1020,7 @@ static void SetupTriangle(const OutputVertexData* v0, const OutputVertexData* v1
   job.C2 = C2;
   job.C3 = C3;
 
-  s_pool.PublishJob(u64(maxx - minx) * u64(maxy - miny));
+  s_pool.PublishJob();
 }
 
 static void RasterizeTriangle(RasterContext& context, int thread_index, int num_threads)

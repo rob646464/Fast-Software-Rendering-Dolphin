@@ -18,6 +18,8 @@
 #include "Core/HW/Memmap.h"
 #include "Core/System.h"
 
+#include "Common/Assert.h"
+#include "VideoBackends/Software/BatchState.h"
 #include "VideoCommon/BPMemory.h"
 #include "VideoCommon/TextureDecoder.h"
 
@@ -78,13 +80,13 @@ static inline void AddTexel(const u8* inTexel, u32* outTexel, u32 fract)
   outTexel[3] += inTexel[3] * fract;
 }
 
-void Sample(s32 s, s32 t, s32 lod, bool linear, u8 texmap, u8* sample)
+void Sample(const BatchState& state, s32 s, s32 t, s32 lod, bool linear, u8 texmap, u8* sample)
 {
   int baseMip = 0;
   bool mipLinear = false;
 
 #if (ALLOW_MIPMAP)
-  auto texUnit = bpmem.tex.GetUnit(texmap);
+  auto texUnit = state.bp.tex.GetUnit(texmap);
   const TexMode0& tm0 = texUnit.texMode0;
 
   const s32 lodFract = lod & 0xf;
@@ -105,10 +107,10 @@ void Sample(s32 s, s32 t, s32 lod, bool linear, u8 texmap, u8* sample)
     u8 sampledTex[4];
     u32 texel[4];
 
-    SampleMip(s, t, baseMip, linear, texmap, sampledTex);
+    SampleMip(state, s, t, baseMip, linear, texmap, sampledTex);
     SetTexel(sampledTex, texel, (16 - lodFract));
 
-    SampleMip(s, t, baseMip + 1, linear, texmap, sampledTex);
+    SampleMip(state, s, t, baseMip + 1, linear, texmap, sampledTex);
     AddTexel(sampledTex, texel, lodFract);
 
     sample[0] = (u8)(texel[0] >> 4);
@@ -119,7 +121,7 @@ void Sample(s32 s, s32 t, s32 lod, bool linear, u8 texmap, u8* sample)
   else
 #endif
   {
-    SampleMip(s, t, baseMip, linear, texmap, sample);
+    SampleMip(state, s, t, baseMip, linear, texmap, sample);
   }
 }
 
@@ -138,9 +140,9 @@ struct LevelSource
   std::span<const u8> tlut;
 };
 
-LevelSource GetLevelSource(u8 texmap, s32 mip)
+LevelSource GetLevelSource(const BPMemory& bp, u8 texmap, s32 mip)
 {
-  auto texUnit = bpmem.tex.GetUnit(texmap);
+  auto texUnit = bp.tex.GetUnit(texmap);
   const TexImage0& ti0 = texUnit.texImage0;
   const TexTLUT& texTlut = texUnit.texTlut;
 
@@ -222,13 +224,6 @@ inline void DecodeTexel(const LevelSource& src, int s, int t, u8* texel)
 // Entries are keyed by a hash of every byte that the decoder could read for that level (texture
 // data and palette), along with all other decoding parameters, so a texture whose contents change
 // in memory is simply treated as a new texture.
-struct DecodedLevel
-{
-  std::vector<u32> texels;
-  int width;
-  int height;
-  u64 last_used_batch = 0;
-};
 
 struct LevelKey
 {
@@ -244,7 +239,6 @@ struct LevelKeyHasher
   size_t operator()(const LevelKey& key) const { return static_cast<size_t>(key.hash.low64); }
 };
 
-constexpr int MAX_MIP_SLOTS = 20;
 constexpr size_t MAX_CACHE_BYTES = 256 * 1024 * 1024;
 
 std::mutex s_cache_mutex;
@@ -252,9 +246,6 @@ std::unordered_map<LevelKey, DecodedLevel, LevelKeyHasher> s_cache;
 size_t s_cache_bytes = 0;
 u64 s_batch_counter = 0;
 
-// Levels resolved for the current batch. Reset in BeginBatch, filled lazily by whichever
-// rasterizer thread samples a level first.
-std::array<std::array<std::atomic<const DecodedLevel*>, MAX_MIP_SLOTS>, 8> s_batch_levels;
 
 // The size of an image in the given format, rounded up to whole blocks. The per-texel decoder
 // never reads beyond this (see TextureDecoderReadBoundsTest).
@@ -272,9 +263,9 @@ size_t GetReadableSize(std::span<const u8> span, size_t size)
   return std::min(span.size(), size);
 }
 
-const DecodedLevel* LookupLevel(u8 texmap, s32 mip)
+const DecodedLevel* LookupLevel(const BPMemory& bp, u8 texmap, s32 mip)
 {
-  const LevelSource src = GetLevelSource(texmap, mip);
+  const LevelSource src = GetLevelSource(bp, texmap, mip);
   const int width = src.image_width_minus_1 + 1;
   const int height = src.image_height_minus_1 + 1;
 
@@ -360,22 +351,17 @@ const DecodedLevel* LookupLevel(u8 texmap, s32 mip)
   return &it->second;
 }
 
-inline const DecodedLevel& GetLevel(u8 texmap, s32 mip)
+inline const DecodedLevel& GetLevel(const BatchState& state, u8 texmap, s32 mip)
 {
-  if (mip < MAX_MIP_SLOTS) [[likely]]
+  const DecodedLevel* level =
+      mip < MAX_MIP_LEVELS ? state.tex_levels[texmap][mip] : nullptr;
+  if (!level) [[unlikely]]
   {
-    std::atomic<const DecodedLevel*>& slot = s_batch_levels[texmap][mip];
-    const DecodedLevel* level = slot.load(std::memory_order_acquire);
-    if (!level) [[unlikely]]
-    {
-      level = LookupLevel(texmap, mip);
-      slot.store(level, std::memory_order_release);
-    }
-    return *level;
+    // ResolveTextures should have covered every level that can be sampled.
+    ASSERT_MSG(VIDEO, false, "Unexpected texture level {} for texmap {}", mip, texmap);
+    level = LookupLevel(state.bp, texmap, mip);
   }
-
-  // Not reachable with valid LODs, but stay correct anyway.
-  return *LookupLevel(texmap, mip);
+  return *level;
 }
 
 inline void FetchTexel(const DecodedLevel& level, int s, int t, u8* texel)
@@ -384,47 +370,94 @@ inline void FetchTexel(const DecodedLevel& level, int s, int t, u8* texel)
 }
 }  // namespace
 
-void BeginBatch()
+static void MarkUsedLevels(const BPMemory& bp, u32 texmap,
+                           std::array<std::array<bool, MAX_MIP_LEVELS>, 8>& used)
 {
-  // Called while no rasterization is in progress.
-  for (auto& texmap_levels : s_batch_levels)
+  const TexMode0& tm0 = bp.tex.GetUnit(texmap).texMode0;
+  const TexMode1& tm1 = bp.tex.GetUnit(texmap).texMode1;
+
+  // See Sample() and CalculateLOD in Rasterizer.cpp: the LOD is clamped into the range between
+  // min_lod and max_lod (in whichever order they are), and the level after the base level may be
+  // used as well.
+  int first = 0;
+  int last = 0;
+  if (tm0.mipmap_filter != MipMode::None)
   {
-    for (auto& slot : texmap_levels)
-      slot.store(nullptr, std::memory_order_relaxed);
+    const int lo = std::min<int>(tm1.min_lod, tm1.max_lod);
+    const int hi = std::max<int>(tm1.min_lod, tm1.max_lod);
+    first = lo >> 4;
+    last = (hi >> 4) + 1;
+  }
+  for (int level = first; level <= last; level++)
+    used[texmap][level] = true;
+}
+
+void ResolveTextures(BatchState& state)
+{
+  const BPMemory& bp = state.bp;
+
+  std::array<std::array<bool, MAX_MIP_LEVELS>, 8> used{};
+  for (u32 i = 0; i < bp.genMode.numindstages; i++)
+    MarkUsedLevels(bp, bp.tevindref.getTexMap(i), used);
+  if (bp.genMode.numtexgens > 0)
+  {
+    for (u32 stage = 0; stage <= bp.genMode.numtevstages; stage++)
+    {
+      const TwoTevStageOrders& order = bp.tevorders[stage >> 1];
+      if (order.getEnable(stage & 1))
+        MarkUsedLevels(bp, order.getTexMap(stage & 1), used);
+    }
   }
 
   s_batch_counter++;
+  for (u32 texmap = 0; texmap < 8; texmap++)
+  {
+    for (int level = 0; level < MAX_MIP_LEVELS; level++)
+    {
+      state.tex_levels[texmap][level] =
+          used[texmap][level] ? LookupLevel(bp, static_cast<u8>(texmap), level) : nullptr;
+    }
+  }
+}
 
+bool NeedsEviction()
+{
+  return s_cache_bytes > MAX_CACHE_BYTES;
+}
+
+void Evict()
+{
+  // Called while no rasterization is in progress.
+  std::lock_guard lock(s_cache_mutex);
+
+  // Evict everything that wasn't used recently.
+  std::erase_if(s_cache, [](const auto& item) {
+    if (s_batch_counter - item.second.last_used_batch < 1000)
+      return false;
+    s_cache_bytes -= item.second.texels.size() * sizeof(u32);
+    return true;
+  });
   if (s_cache_bytes > MAX_CACHE_BYTES)
   {
-    // Evict everything that wasn't used recently.
-    std::erase_if(s_cache, [](const auto& item) {
-      if (s_batch_counter - item.second.last_used_batch < 1000)
-        return false;
-      s_cache_bytes -= item.second.texels.size() * sizeof(u32);
-      return true;
-    });
-    if (s_cache_bytes > MAX_CACHE_BYTES)
-    {
-      s_cache.clear();
-      s_cache_bytes = 0;
-    }
+    s_cache.clear();
+    s_cache_bytes = 0;
   }
 }
 
 void ClearCache()
 {
-  BeginBatch();
+  std::lock_guard lock(s_cache_mutex);
   s_cache.clear();
   s_cache_bytes = 0;
 }
 
-void SampleMip(s32 s, s32 t, s32 mip, bool linear, u8 texmap, u8* sample)
+void SampleMip(const BatchState& state, s32 s, s32 t, s32 mip, bool linear, u8 texmap,
+               u8* sample)
 {
-  auto texUnit = bpmem.tex.GetUnit(texmap);
+  auto texUnit = state.bp.tex.GetUnit(texmap);
   const TexMode0& tm0 = texUnit.texMode0;
 
-  const DecodedLevel& level = GetLevel(texmap, mip);
+  const DecodedLevel& level = GetLevel(state, texmap, mip);
   const int image_width = level.width;
   const int image_height = level.height;
 

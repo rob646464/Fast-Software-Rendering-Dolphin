@@ -9,6 +9,8 @@
 #include "VideoCommon/BPMemory.h"
 #include "VideoCommon/PerfQueryBase.h"
 
+struct BatchState;
+
 class Tev
 {
   struct TevColor
@@ -205,14 +207,16 @@ class Tev
     INDIRECT = 32
   };
 
-  void SetRasColor(RasColorChan colorChan, u32 swaptable);
+  void SetRasColor(const BPMemory& bp, RasColorChan colorChan, u32 swaptable);
 
   void DrawColorRegular(const TevStageCombiner::ColorCombiner& cc, const InputRegType inputs[4]);
   void DrawColorCompare(const TevStageCombiner::ColorCombiner& cc, const InputRegType inputs[4]);
   void DrawAlphaRegular(const TevStageCombiner::AlphaCombiner& ac, const InputRegType inputs[4]);
   void DrawAlphaCompare(const TevStageCombiner::AlphaCombiner& ac, const InputRegType inputs[4]);
 
-  void Indirect(unsigned int stageNum, s32 s, s32 t);
+  void Indirect(const BPMemory& bp, unsigned int stageNum, s32 s, s32 t);
+
+  const BatchState* m_state = nullptr;
 
 public:
   s32 Position[3]{};
@@ -256,6 +260,8 @@ public:
   // lets the rasterizer hand that state over between threads.
   void CopyCarryStateFrom(const Tev& other);
 
-  void SetKonstColors();
+  // Must be called before drawing pixels of a batch with different state.
+  void SetBatchState(const BatchState& state);
+  const BatchState* GetBatchState() const { return m_state; }
   void Draw();
 };

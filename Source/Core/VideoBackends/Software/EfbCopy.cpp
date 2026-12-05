@@ -6,6 +6,7 @@
 #include <algorithm>
 
 #include "Common/CommonTypes.h"
+#include "VideoBackends/Software/Rasterizer.h"
 #include "VideoBackends/Software/SWEfbInterface.h"
 
 #include "VideoCommon/BPMemory.h"
@@ -15,6 +16,9 @@ namespace EfbCopy
 {
 void ClearEfb()
 {
+  // Finish drawing before overwriting the EFB.
+  Rasterizer::Sync();
+
   u32 clearColor = (bpmem.clearcolorAR & 0xff) << 24 | bpmem.clearcolorGB << 8 |
                    (bpmem.clearcolorAR & 0xff00) >> 8;
 

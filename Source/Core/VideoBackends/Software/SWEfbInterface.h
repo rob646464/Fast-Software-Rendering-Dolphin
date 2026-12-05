@@ -5,6 +5,7 @@
 
 #include "Common/CommonTypes.h"
 #include "Common/MathUtil.h"
+#include "VideoCommon/BPMemory.h"
 #include "VideoCommon/EFBInterface.h"
 #include "VideoCommon/PerfQueryBase.h"
 
@@ -38,12 +39,12 @@ enum
 // color order is ABGR in order to emulate RGBA on little-endian hardware
 
 // does full blending of an incoming pixel
-void BlendTev(u16 x, u16 y, u8* color);
+void BlendTev(const BPMemory& bp, u16 x, u16 y, u8* color);
 
 // compare z at location x,y
 // writes it if it passes
 // returns result of compare.
-bool ZCompare(u16 x, u16 y, u32 z);
+bool ZCompare(const BPMemory& bp, u16 x, u16 y, u32 z);
 
 // sets the color and alpha
 void SetColor(u16 x, u16 y, u8* color);

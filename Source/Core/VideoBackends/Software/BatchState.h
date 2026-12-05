@@ -1,0 +1,42 @@
+// Copyright 2026 Dolphin Emulator Project
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+#pragma once
+
+#include <array>
+
+#include "Common/CommonTypes.h"
+#include "VideoCommon/BPMemory.h"
+#include "VideoCommon/ConstantManager.h"
+
+namespace TextureSampler
+{
+struct DecodedLevel;
+
+// Highest mip level the sampler can access: LODs are clamped to at most 255 (s4.4), and
+// mipmapping may access the level after the base one.
+constexpr int MAX_MIP_LEVELS = (255 >> 4) + 2;
+}  // namespace TextureSampler
+
+// A snapshot of all GPU state that rasterizing a batch depends on. Per-pixel code reads only this
+// (never the live bpmem/xfmem/constants), so batches can be rasterized after the GPU thread has
+// moved on.
+struct BatchState
+{
+  BPMemory bp;
+
+  // Pixel shader constants (TEV register initial values and konst colors)
+  std::array<int4, 4> colors;
+  std::array<int4, 4> kcolors;
+
+  float viewport_wd;
+
+  // Texture levels for each texmap that the batch may sample, resolved when the batch is
+  // submitted. nullptr for levels that can't be sampled.
+  std::array<std::array<const TextureSampler::DecodedLevel*, TextureSampler::MAX_MIP_LEVELS>, 8>
+      tex_levels;
+
+  // Whether pixels may read Tev/raster state left over from the previously drawn pixel, which
+  // requires rasterizing in submission order on a single thread.
+  bool reads_carried_state;
+};

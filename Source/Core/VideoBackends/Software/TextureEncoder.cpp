@@ -9,6 +9,7 @@
 #include "Common/MsgHandler.h"
 #include "Common/Swap.h"
 
+#include "VideoBackends/Software/Rasterizer.h"
 #include "VideoBackends/Software/SWEfbInterface.h"
 #include "VideoBackends/Software/SWTexture.h"
 
@@ -1485,6 +1486,9 @@ void Encode(AbstractStagingTexture* dst, const EFBCopyParams& params, u32 native
   // a width of 2560. When we copy the texture back later on, it'll use the tightly packed stride.
   ASSERT(memory_stride <= (dst->GetConfig().width * dst->GetTexelSize()));
   static_cast<SW::SWStagingTexture*>(dst)->SetMapStride(memory_stride);
+
+  // Make sure everything has been drawn before reading the EFB.
+  Rasterizer::Sync();
   EfbInterface::BenchOnCopy(params.copy_format == EFBCopyFormat::XFB);  // BENCH-ONLY
 
   if (params.copy_format == EFBCopyFormat::XFB)

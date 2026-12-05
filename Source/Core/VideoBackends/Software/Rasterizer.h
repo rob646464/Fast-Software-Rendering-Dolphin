@@ -16,6 +16,14 @@ void Shutdown();
 // happen on other threads, but is always complete once EndBatch returns.
 void BeginBatch();
 void EndBatch();
+
+// Waits for all queued rasterization to finish and updates perf counters, the bounding box and
+// statistics. Must be called (on the GPU thread) before anything reads the EFB or those values.
+void Sync();
+// Waits for all rasterization queued so far to finish, from any thread.
+void WaitForIdle();
+// Whether Sync() would update perf counters, the bounding box or statistics.
+bool HasUnmergedWork();
 void ScissorChanged();
 
 void UpdateZSlope(const OutputVertexData* v0, const OutputVertexData* v1,

@@ -7,6 +7,7 @@
 #include <array>
 
 #include "Common/CommonTypes.h"
+#include "VideoBackends/Software/Rasterizer.h"
 
 namespace BBoxManager
 {
@@ -45,6 +46,8 @@ namespace SW
 {
 std::vector<BBoxType> SWBoundingBox::Read(u32 index, u32 length)
 {
+  Rasterizer::Sync();
+
   std::vector<BBoxType> values(length);
 
   for (u32 i = 0; i < length; i++)
@@ -57,6 +60,8 @@ std::vector<BBoxType> SWBoundingBox::Read(u32 index, u32 length)
 
 void SWBoundingBox::Write(u32 index, std::span<const BBoxType> values)
 {
+  Rasterizer::Sync();
+
   for (size_t i = 0; i < values.size(); i++)
   {
     BBoxManager::SetCoordinate(static_cast<BBoxManager::Coordinate>(index + i), values[i]);

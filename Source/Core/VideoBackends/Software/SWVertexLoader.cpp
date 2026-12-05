@@ -87,7 +87,7 @@ void SWVertexLoader::DrawCurrentBatch(u32 base_index, u32 num_indices, u32 base_
     INCSTAT(g_stats.this_frame.num_vertices_loaded);
   }
 
-  // Wait for any rasterization still in flight on other threads.
+  // Rasterization may still be in progress on other threads after this.
   Rasterizer::EndBatch();
 
   INCSTAT(g_stats.this_frame.num_drawn_objects);

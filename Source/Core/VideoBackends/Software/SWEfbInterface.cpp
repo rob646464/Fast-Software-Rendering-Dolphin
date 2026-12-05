@@ -14,6 +14,7 @@
 #include "Core/Config/GraphicsSettings.h"
 
 #include "VideoBackends/Software/CopyRegion.h"
+#include "VideoBackends/Software/Rasterizer.h"
 #include "VideoCommon/BPMemory.h"
 #include "VideoCommon/LookUpTables.h"
 #include "VideoCommon/PerfQueryBase.h"
@@ -58,9 +59,9 @@ static inline void Write24(u32 offset, u32 value)
   std::memcpy(&efb[offset], &value, 3);
 }
 
-static void SetPixelAlphaOnly(u32 offset, u8 a)
+static void SetPixelAlphaOnly(const BPMemory& bp, u32 offset, u8 a)
 {
-  switch (bpmem.zcontrol.pixel_format)
+  switch (bp.zcontrol.pixel_format)
   {
   case PixelFormat::RGB8_Z24:
   case PixelFormat::Z24:
@@ -77,14 +78,14 @@ static void SetPixelAlphaOnly(u32 offset, u8 a)
   }
   break;
   default:
-    ERROR_LOG_FMT(VIDEO, "Unsupported pixel format: {}", bpmem.zcontrol.pixel_format);
+    ERROR_LOG_FMT(VIDEO, "Unsupported pixel format: {}", bp.zcontrol.pixel_format);
     break;
   }
 }
 
-static void SetPixelColorOnly(u32 offset, u8* rgb)
+static void SetPixelColorOnly(const BPMemory& bp, u32 offset, u8* rgb)
 {
-  switch (bpmem.zcontrol.pixel_format)
+  switch (bp.zcontrol.pixel_format)
   {
   case PixelFormat::RGB8_Z24:
   case PixelFormat::Z24:
@@ -118,14 +119,14 @@ static void SetPixelColorOnly(u32 offset, u8* rgb)
   }
   break;
   default:
-    ERROR_LOG_FMT(VIDEO, "Unsupported pixel format: {}", bpmem.zcontrol.pixel_format);
+    ERROR_LOG_FMT(VIDEO, "Unsupported pixel format: {}", bp.zcontrol.pixel_format);
     break;
   }
 }
 
-static void SetPixelAlphaColor(u32 offset, u8* color)
+static void SetPixelAlphaColor(const BPMemory& bp, u32 offset, u8* color)
 {
-  switch (bpmem.zcontrol.pixel_format)
+  switch (bp.zcontrol.pixel_format)
   {
   case PixelFormat::RGB8_Z24:
   case PixelFormat::Z24:
@@ -160,16 +161,16 @@ static void SetPixelAlphaColor(u32 offset, u8* color)
   }
   break;
   default:
-    ERROR_LOG_FMT(VIDEO, "Unsupported pixel format: {}", bpmem.zcontrol.pixel_format);
+    ERROR_LOG_FMT(VIDEO, "Unsupported pixel format: {}", bp.zcontrol.pixel_format);
     break;
   }
 }
 
-static u32 GetPixelColor(u32 offset)
+static u32 GetPixelColor(const BPMemory& bp, u32 offset)
 {
   const u32 src = Read24(offset);
 
-  switch (bpmem.zcontrol.pixel_format)
+  switch (bp.zcontrol.pixel_format)
   {
   case PixelFormat::RGB8_Z24:
   case PixelFormat::Z24:
@@ -186,14 +187,14 @@ static u32 GetPixelColor(u32 offset)
     return 0xff | ((src & 0x00ffffff) << 8);
 
   default:
-    ERROR_LOG_FMT(VIDEO, "Unsupported pixel format: {}", bpmem.zcontrol.pixel_format);
+    ERROR_LOG_FMT(VIDEO, "Unsupported pixel format: {}", bp.zcontrol.pixel_format);
     return 0;
   }
 }
 
-static void SetPixelDepth(u32 offset, u32 depth)
+static void SetPixelDepth(const BPMemory& bp, u32 offset, u32 depth)
 {
-  switch (bpmem.zcontrol.pixel_format)
+  switch (bp.zcontrol.pixel_format)
   {
   case PixelFormat::RGB8_Z24:
   case PixelFormat::RGBA6_Z24:
@@ -215,16 +216,16 @@ static void SetPixelDepth(u32 offset, u32 depth)
   }
   break;
   default:
-    ERROR_LOG_FMT(VIDEO, "Unsupported pixel format: {}", bpmem.zcontrol.pixel_format);
+    ERROR_LOG_FMT(VIDEO, "Unsupported pixel format: {}", bp.zcontrol.pixel_format);
     break;
   }
 }
 
-static u32 GetPixelDepth(u32 offset)
+static u32 GetPixelDepth(const BPMemory& bp, u32 offset)
 {
   u32 depth = 0;
 
-  switch (bpmem.zcontrol.pixel_format)
+  switch (bp.zcontrol.pixel_format)
   {
   case PixelFormat::RGB8_Z24:
   case PixelFormat::RGBA6_Z24:
@@ -240,7 +241,7 @@ static u32 GetPixelDepth(u32 offset)
   }
   break;
   default:
-    ERROR_LOG_FMT(VIDEO, "Unsupported pixel format: {}", bpmem.zcontrol.pixel_format);
+    ERROR_LOG_FMT(VIDEO, "Unsupported pixel format: {}", bp.zcontrol.pixel_format);
     break;
   }
 
@@ -329,10 +330,10 @@ static u32 GetDestinationFactor(u8* srcClr, u8* dstClr, DstBlendFactor mode)
   return 0;
 }
 
-static void BlendColor(u8* srcClr, u8* dstClr)
+static void BlendColor(const BPMemory& bp, u8* srcClr, u8* dstClr)
 {
-  u32 srcFactor = GetSourceFactor(srcClr, dstClr, bpmem.blendmode.src_factor);
-  u32 dstFactor = GetDestinationFactor(srcClr, dstClr, bpmem.blendmode.dst_factor);
+  u32 srcFactor = GetSourceFactor(srcClr, dstClr, bp.blendmode.src_factor);
+  u32 dstFactor = GetDestinationFactor(srcClr, dstClr, bp.blendmode.dst_factor);
 
   for (int i = 0; i < 4; i++)
   {
@@ -415,10 +416,10 @@ static void SubtractBlend(u8* srcClr, u8* dstClr)
   }
 }
 
-static void Dither(u16 x, u16 y, u8* color)
+static void Dither(const BPMemory& bp, u16 x, u16 y, u8* color)
 {
   // No dithering for RGB8 mode
-  if (!bpmem.blendmode.dither || bpmem.zcontrol.pixel_format != PixelFormat::RGBA6_Z24)
+  if (!bp.blendmode.dither || bp.zcontrol.pixel_format != PixelFormat::RGBA6_Z24)
     return;
 
   // Flipper uses a standard 2x2 Bayer Matrix for 6 bit dithering
@@ -429,72 +430,75 @@ static void Dither(u16 x, u16 y, u8* color)
     color[i] = ((color[i] - (color[i] >> 6)) + dither[y & 1][x & 1]) & 0xfc;
 }
 
-void BlendTev(u16 x, u16 y, u8* color)
+void BlendTev(const BPMemory& bp, u16 x, u16 y, u8* color)
 {
   const u32 offset = GetColorOffset(x, y);
-  u32 dstClr = GetPixelColor(offset);
+  u32 dstClr = GetPixelColor(bp, offset);
 
   u8* dstClrPtr = (u8*)&dstClr;
 
-  if (bpmem.blendmode.blend_enable)
+  if (bp.blendmode.blend_enable)
   {
-    if (bpmem.blendmode.subtract)
+    if (bp.blendmode.subtract)
       SubtractBlend(color, dstClrPtr);
     else
-      BlendColor(color, dstClrPtr);
+      BlendColor(bp, color, dstClrPtr);
   }
-  else if (bpmem.blendmode.logic_op_enable)
+  else if (bp.blendmode.logic_op_enable)
   {
-    LogicBlend(*((u32*)color), &dstClr, bpmem.blendmode.logic_mode);
+    LogicBlend(*((u32*)color), &dstClr, bp.blendmode.logic_mode);
   }
   else
   {
     dstClrPtr = color;
   }
 
-  if (bpmem.dstalpha.enable)
-    dstClrPtr[ALP_C] = bpmem.dstalpha.alpha;
+  if (bp.dstalpha.enable)
+    dstClrPtr[ALP_C] = bp.dstalpha.alpha;
 
-  if (bpmem.blendmode.color_update)
+  if (bp.blendmode.color_update)
   {
-    Dither(x, y, dstClrPtr);
-    if (bpmem.blendmode.alpha_update)
-      SetPixelAlphaColor(offset, dstClrPtr);
+    Dither(bp, x, y, dstClrPtr);
+    if (bp.blendmode.alpha_update)
+      SetPixelAlphaColor(bp, offset, dstClrPtr);
     else
-      SetPixelColorOnly(offset, dstClrPtr);
+      SetPixelColorOnly(bp, offset, dstClrPtr);
   }
-  else if (bpmem.blendmode.alpha_update)
+  else if (bp.blendmode.alpha_update)
   {
-    SetPixelAlphaOnly(offset, dstClrPtr[ALP_C]);
+    SetPixelAlphaOnly(bp, offset, dstClrPtr[ALP_C]);
   }
 }
 
 void SetColor(u16 x, u16 y, u8* color)
 {
+  const BPMemory& bp = bpmem;
   u32 offset = GetColorOffset(x, y);
-  if (bpmem.blendmode.color_update)
+  if (bp.blendmode.color_update)
   {
-    if (bpmem.blendmode.alpha_update)
-      SetPixelAlphaColor(offset, color);
+    if (bp.blendmode.alpha_update)
+      SetPixelAlphaColor(bp, offset, color);
     else
-      SetPixelColorOnly(offset, color);
+      SetPixelColorOnly(bp, offset, color);
   }
-  else if (bpmem.blendmode.alpha_update)
+  else if (bp.blendmode.alpha_update)
   {
-    SetPixelAlphaOnly(offset, color[ALP_C]);
+    SetPixelAlphaOnly(bp, offset, color[ALP_C]);
   }
 }
 
 void SetDepth(u16 x, u16 y, u32 depth)
 {
-  if (bpmem.zmode.update_enable)
-    SetPixelDepth(GetDepthOffset(x, y), depth);
+  const BPMemory& bp = bpmem;
+  if (bp.zmode.update_enable)
+    SetPixelDepth(bp, GetDepthOffset(x, y), depth);
 }
 
 static u32 GetColor(u16 x, u16 y)
 {
+  const BPMemory& bp = bpmem;
   u32 offset = GetColorOffset(x, y);
-  return GetPixelColor(offset);
+  return GetPixelColor(bp, offset);
 }
 
 static u32 VerticalFilter(const std::array<u32, 3>& colors,
@@ -583,8 +587,9 @@ static yuv444 ConvertColorToYUV(u32 color)
 
 static u32 GetDepth(u16 x, u16 y)
 {
+  const BPMemory& bp = bpmem;
   u32 offset = GetDepthOffset(x, y);
-  return GetPixelDepth(offset);
+  return GetPixelDepth(bp, offset);
 }
 
 // BENCH-ONLY: log a timestamp per copy and (optionally) a hash of the whole EFB.
@@ -622,10 +627,11 @@ void EncodeXFB(u8* xfb_in_ram, u32 memory_stride, const MathUtil::Rectangle<int>
 
   const int left = source_rect.left;
   const int right = source_rect.right;
-  const bool clamp_top = bpmem.triggerEFBCopy.clamp_top;
-  const bool clamp_bottom = bpmem.triggerEFBCopy.clamp_bottom;
+  const BPMemory& bp = bpmem;
+  const bool clamp_top = bp.triggerEFBCopy.clamp_top;
+  const bool clamp_bottom = bp.triggerEFBCopy.clamp_bottom;
   const float gamma_rcp = 1.0f / gamma;
-  const auto filter_coefficients = bpmem.copyfilter.GetCoefficients();
+  const auto filter_coefficients = bp.copyfilter.GetCoefficients();
 
   // this assumes copies will always start on an even (YU) pixel and the
   // copy always has an even width, which might not be true.
@@ -700,14 +706,14 @@ void EncodeXFB(u8* xfb_in_ram, u32 memory_stride, const MathUtil::Rectangle<int>
                  dst_width, dst_height);
 }
 
-bool ZCompare(u16 x, u16 y, u32 z)
+bool ZCompare(const BPMemory& bp, u16 x, u16 y, u32 z)
 {
   u32 offset = GetDepthOffset(x, y);
-  u32 depth = GetPixelDepth(offset);
+  u32 depth = GetPixelDepth(bp, offset);
 
   bool pass;
 
-  switch (bpmem.zmode.func)
+  switch (bp.zmode.func)
   {
   case CompareMode::Never:
     pass = false;
@@ -735,13 +741,13 @@ bool ZCompare(u16 x, u16 y, u32 z)
     break;
   default:
     pass = false;
-    ERROR_LOG_FMT(VIDEO, "Bad Z compare mode {}", bpmem.zmode.func);
+    ERROR_LOG_FMT(VIDEO, "Bad Z compare mode {}", bp.zmode.func);
     break;
   }
 
-  if (pass && bpmem.zmode.update_enable)
+  if (pass && bp.zmode.update_enable)
   {
-    SetPixelDepth(offset, z);
+    SetPixelDepth(bp, offset, z);
   }
 
   return pass;
@@ -795,6 +801,9 @@ void SWEFBInterface::PokeDepth(FramebufferManager* framebuffer_manager, u16 x, u
 
 u32 SWEFBInterface::PeekColorInternal(FramebufferManager* framebuffer_manager, u16 x, u16 y)
 {
+  // This is called on the CPU thread.
+  Rasterizer::WaitForIdle();
+
   const u32 color = EfbInterface::GetColor(x, y);
 
   // rgba to argb
@@ -805,6 +814,9 @@ u32 SWEFBInterface::PeekColorInternal(FramebufferManager* framebuffer_manager, u
 
 u32 SWEFBInterface::PeekDepthInternal(FramebufferManager* framebuffer_manager, u16 x, u16 y)
 {
+  // This is called on the CPU thread.
+  Rasterizer::WaitForIdle();
+
   return EfbInterface::GetDepth(x, y);
 }
 

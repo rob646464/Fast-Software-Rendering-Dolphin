@@ -31,10 +31,15 @@ public:
   ~PerfQuery() override {}
   void EnableQuery(PerfQueryGroup type) override {}
   void DisableQuery(PerfQueryGroup type) override {}
-  void ResetQuery() override { EfbInterface::ResetPerfQuery(); }
+  void ResetQuery() override
+  {
+    Rasterizer::Sync();
+    EfbInterface::ResetPerfQuery();
+  }
   u32 GetQueryResult(PerfQueryType type) override { return EfbInterface::GetPerfQueryResult(type); }
-  void FlushResults() override {}
-  bool IsFlushed() const override { return true; }
+  // Called on the GPU thread when IsFlushed returns false, before results are read
+  void FlushResults() override { Rasterizer::Sync(); }
+  bool IsFlushed() const override { return !Rasterizer::HasUnmergedWork(); }
 };
 
 std::string VideoSoftware::GetConfigName() const
