@@ -4,6 +4,7 @@
 #include "VideoBackends/Software/SWVertexLoader.h"
 
 #include <cstddef>
+#include <cstring>
 #include <limits>
 
 #include "Common/Assert.h"
@@ -65,21 +66,36 @@ void SWVertexLoader::DrawCurrentBatch(u32 base_index, u32 num_indices, u32 base_
   m_setup_unit.Init(primitive_type);
   Rasterizer::BeginBatch();
 
+  m_vertex_cache_batch++;
   for (u32 i = 0; i < m_index_generator.GetIndexLen(); i++)
   {
     const u16 index = m_cpu_index_buffer[i];
-    memset(static_cast<void*>(&m_vertex), 0, sizeof(m_vertex));
-
-    // parse the videocommon format to our own struct format (m_vertex)
-    SetFormat();
-    ParseVertex(VertexLoaderManager::GetCurrentVertexFormat()->GetVertexDeclaration(), index);
-
-    // transform this vertex so that it can be used for rasterization (outVertex)
     OutputVertexData* outVertex = m_setup_unit.GetVertex();
-    TransformUnit::TransformPosition(&m_vertex, outVertex);
-    TransformUnit::TransformNormal(&m_vertex, outVertex);
-    TransformUnit::TransformColor(&m_vertex, outVertex);
-    TransformUnit::TransformTexCoord(&m_vertex, outVertex);
+
+    const u64 tag = (m_vertex_cache_batch << 16) | index;
+    const u32 slot = index % VERTEX_CACHE_SIZE;
+    if (m_vertex_cache_tags[slot] == tag)
+    {
+      // This vertex was already transformed in this batch.
+      std::memcpy(static_cast<void*>(outVertex), &m_vertex_cache[slot], sizeof(*outVertex));
+    }
+    else
+    {
+      memset(static_cast<void*>(&m_vertex), 0, sizeof(m_vertex));
+
+      // parse the videocommon format to our own struct format (m_vertex)
+      SetFormat();
+      ParseVertex(VertexLoaderManager::GetCurrentVertexFormat()->GetVertexDeclaration(), index);
+
+      // transform this vertex so that it can be used for rasterization (outVertex)
+      TransformUnit::TransformPosition(&m_vertex, outVertex);
+      TransformUnit::TransformNormal(&m_vertex, outVertex);
+      TransformUnit::TransformColor(&m_vertex, outVertex);
+      TransformUnit::TransformTexCoord(&m_vertex, outVertex);
+
+      std::memcpy(static_cast<void*>(&m_vertex_cache[slot]), outVertex, sizeof(*outVertex));
+      m_vertex_cache_tags[slot] = tag;
+    }
 
     // assemble and rasterize the primitive
     m_setup_unit.SetupVertex();

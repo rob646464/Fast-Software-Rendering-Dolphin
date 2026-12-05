@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <array>
 #include <memory>
 #include <vector>
 
@@ -30,4 +31,12 @@ protected:
 
   InputVertexData m_vertex{};
   SetupUnit m_setup_unit;
+
+  // Transformed vertices of the current batch by index (direct-mapped), since indices made from
+  // strips, fans and quads use most vertices several times. The vertex and transform state can't
+  // change during a batch, so a transformed vertex only depends on its index.
+  static constexpr u32 VERTEX_CACHE_SIZE = 256;
+  std::array<u64, VERTEX_CACHE_SIZE> m_vertex_cache_tags{};  // (batch << 16) | index
+  std::array<OutputVertexData, VERTEX_CACHE_SIZE> m_vertex_cache{};
+  u64 m_vertex_cache_batch = 0;
 };
