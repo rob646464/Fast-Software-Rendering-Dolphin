@@ -3,7 +3,10 @@
 #include "Common/Assert.h"
 #include "Common/MathUtil.h"
 
+#include <algorithm>
 #include <cmath>
+#include <cstring>
+#include <vector>
 
 namespace SW
 {
@@ -24,20 +27,27 @@ void CopyRegion(const T* const source, const MathUtil::Rectangle<int>& srcrect, 
   double x_ratio = srcrect.GetWidth() / static_cast<double>(dstrect.GetWidth());
   double y_ratio = srcrect.GetHeight() / static_cast<double>(dstrect.GetHeight());
 
+  // The source column of each destination column is the same for every row.
+  std::vector<int> src_xs(std::max(copy_width, 0));
+  for (int x_off = 0; x_off < copy_width; x_off++)
+    src_xs[x_off] = srcrect.left + static_cast<int>(std::round(x_off * x_ratio));
+  // With no horizontal scaling, each row is a plain copy (x_ratio is exactly 1).
+  const bool same_width = srcrect.GetWidth() == copy_width;
+
   for (int y_off = 0; y_off < copy_height; y_off++)
   {
-    for (int x_off = 0; x_off < copy_width; x_off++)
+    const int dst_y = dstrect.top + y_off;
+    const int src_y = srcrect.top + static_cast<int>(std::round(y_off * y_ratio));
+    T* const dst_row = destination + (dst_y * dst_width) + dstrect.left;
+    const T* const src_row = source + (src_y * src_width);
+
+    if (same_width)
     {
-      int dst_x = dstrect.left + x_off;
-      int dst_y = dstrect.top + y_off;
-      int dst_offset = (dst_y * dst_width) + dst_x;
-
-      int src_x = srcrect.left + static_cast<int>(std::round(x_off * x_ratio));
-      int src_y = srcrect.top + static_cast<int>(std::round(y_off * y_ratio));
-      int src_offset = (src_y * src_width) + src_x;
-
-      destination[dst_offset] = source[src_offset];
+      std::memmove(dst_row, src_row + srcrect.left, sizeof(T) * copy_width);
+      continue;
     }
+    for (int x_off = 0; x_off < copy_width; x_off++)
+      dst_row[x_off] = src_row[src_xs[x_off]];
   }
 }
 
