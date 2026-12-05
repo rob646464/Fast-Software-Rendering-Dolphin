@@ -49,6 +49,8 @@ bool ZCompare(const BPMemory& bp, u16 x, u16 y, u32 z);
 // sets the color and alpha
 void SetColor(u16 x, u16 y, u8* color);
 void SetDepth(u16 x, u16 y, u32 depth);
+void SetColor(const BPMemory& bp, u16 x, u16 y, u8* color);
+void SetDepth(const BPMemory& bp, u16 x, u16 y, u32 depth);
 
 u8* GetPixelPointer(u16 x, u16 y, bool depth);
 void BenchOnCopy(bool is_xfb);  // BENCH-ONLY

@@ -125,6 +125,13 @@ struct Slope
 // a single thread.
 struct TriangleJob
 {
+  enum class Type : u8
+  {
+    Triangle,
+    Clear,
+  };
+  Type type;
+
   const BatchState* state;
   u64 batch_id;
   // Position of this triangle in submission order (for MergeCarryState)
@@ -142,8 +149,12 @@ struct TriangleJob
   s32 FDX12, FDX23, FDX31;
   s32 FDY12, FDY23, FDY31;
 
-  // Bounding rectangle (after scissor)
+  // Bounding rectangle (after scissor); for clears, the inclusive rectangle to clear
   s32 minx, maxx, miny, maxy;
+
+  // Clears only
+  u32 clear_color;
+  u32 clear_z;
 };
 
 // Per-thread rasterization state
@@ -255,6 +266,7 @@ RasterThreadPool s_pool;
 }  // namespace
 
 static void RasterizeTriangle(RasterContext& ctx, int band_index, int num_bands);
+static void RunJob(RasterContext& ctx, int band_index, int num_bands);
 static void MergeThreadCounters(RasterContext& ctx);
 static bool BatchReadsCarriedState(const BPMemory& bp);
 
@@ -366,7 +378,7 @@ void RasterThreadPool::PublishJob()
       ctx.batch_id = job.batch_id;
     }
     ctx.job = &job;
-    RasterizeTriangle(ctx, 0, 1);
+    RunJob(ctx, 0, 1);
     m_unmerged.store(true, std::memory_order_release);
     return;
   }
@@ -516,7 +528,7 @@ void RasterThreadPool::WorkerMain(int worker_index)
         ctx.batch_id = job.batch_id;
       }
       ctx.job = &job;
-      RasterizeTriangle(ctx, worker_index, num_bands);
+      RunJob(ctx, worker_index, num_bands);
 
       worker.read.store(read + 1, std::memory_order_seq_cst);
       if (read + 1 >= m_wait_target.load(std::memory_order_seq_cst))
@@ -661,6 +673,62 @@ void BeginBatch()
 void EndBatch()
 {
   s_pool.EndBatch();
+}
+
+void QueueClear()
+{
+  // Clears only depend on BP state, but go through the same queue as triangles.
+  if (TextureSampler::NeedsEviction())
+  {
+    s_pool.Sync();
+    TextureSampler::Evict();
+  }
+
+  BatchState& state = s_pool.AllocateBatch();
+  std::memcpy(static_cast<void*>(&state.bp), &bpmem, sizeof(BPMemory));
+  state.reads_carried_state = false;
+  for (auto& levels : state.tex_levels)
+    levels.fill(nullptr);
+  s_pool.SubmitBatch();
+
+  TriangleJob& job = s_pool.AllocateJob();
+  job.type = TriangleJob::Type::Clear;
+  job.clear_color = (bpmem.clearcolorAR & 0xff) << 24 | bpmem.clearcolorGB << 8 |
+                    (bpmem.clearcolorAR & 0xff00) >> 8;
+  job.clear_z = bpmem.clearZValue;
+  job.minx = bpmem.copyTexSrcXY.x;
+  job.miny = bpmem.copyTexSrcXY.y;
+  job.maxx = std::min(job.minx + bpmem.copyTexSrcWH.x, EFB_WIDTH - 1);
+  job.maxy = std::min(job.miny + bpmem.copyTexSrcWH.y, EFB_HEIGHT - 1);
+  s_pool.PublishJob();
+
+  s_pool.EndBatch();
+}
+
+static void RunClear(const TriangleJob& job, int band_index, int num_bands)
+{
+  const BPMemory& bp = job.state->bp;
+  u32 clear_color = job.clear_color;
+
+  for (s32 y = job.miny; y <= job.maxy; y++)
+  {
+    if (num_bands > 1 && ((y >> BAND_SHIFT) % num_bands) != band_index)
+      continue;
+    for (s32 x = job.minx; x <= job.maxx; x++)
+    {
+      EfbInterface::SetColor(bp, static_cast<u16>(x), static_cast<u16>(y),
+                             reinterpret_cast<u8*>(&clear_color));
+      EfbInterface::SetDepth(bp, static_cast<u16>(x), static_cast<u16>(y), job.clear_z);
+    }
+  }
+}
+
+static void RunJob(RasterContext& ctx, int band_index, int num_bands)
+{
+  if (ctx.job->type == TriangleJob::Type::Clear) [[unlikely]]
+    RunClear(*ctx.job, band_index, num_bands);
+  else
+    RasterizeTriangle(ctx, band_index, num_bands);
 }
 
 static void MergeThreadCounters(RasterContext& ctx)
@@ -953,6 +1021,7 @@ static void SetupTriangle(const OutputVertexData* v0, const OutputVertexData* v1
     return;
 
   TriangleJob& job = s_pool.AllocateJob();
+  job.type = TriangleJob::Type::Triangle;
   job.ZSlope = ZSlope;
 
   job.DX12 = DX12;

@@ -17,6 +17,9 @@ void Shutdown();
 void BeginBatch();
 void EndBatch();
 
+// Queues clearing the EFB copy source rectangle with the current clear color and depth.
+void QueueClear();
+
 // Waits for all queued rasterization to finish and updates perf counters, the bounding box and
 // statistics. Must be called (on the GPU thread) before anything reads the EFB or those values.
 void Sync();

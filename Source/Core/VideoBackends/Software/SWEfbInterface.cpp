@@ -472,7 +472,11 @@ void BlendTev(const BPMemory& bp, u16 x, u16 y, u8* color)
 
 void SetColor(u16 x, u16 y, u8* color)
 {
-  const BPMemory& bp = bpmem;
+  SetColor(bpmem, x, y, color);
+}
+
+void SetColor(const BPMemory& bp, u16 x, u16 y, u8* color)
+{
   u32 offset = GetColorOffset(x, y);
   if (bp.blendmode.color_update)
   {
@@ -489,7 +493,11 @@ void SetColor(u16 x, u16 y, u8* color)
 
 void SetDepth(u16 x, u16 y, u32 depth)
 {
-  const BPMemory& bp = bpmem;
+  SetDepth(bpmem, x, y, depth);
+}
+
+void SetDepth(const BPMemory& bp, u16 x, u16 y, u32 depth)
+{
   if (bp.zmode.update_enable)
     SetPixelDepth(bp, GetDepthOffset(x, y), depth);
 }
@@ -502,7 +510,7 @@ static u32 GetColor(u16 x, u16 y)
 }
 
 static u32 VerticalFilter(const std::array<u32, 3>& colors,
-                          const std::array<u8, 7>& filterCoefficients)
+                          const std::array<u8, 7>& filterCoefficients, bool disable_copy_filter)
 {
   u8 in_colors[3][4];
   std::memcpy(&in_colors, colors.data(), sizeof(in_colors));
@@ -523,7 +531,6 @@ static u32 VerticalFilter(const std::array<u32, 3>& colors,
     //
     // We normally don't implement enhancements in the software renderer.
     // However, disabling the copy filter is useful for debugging.
-    const bool disable_copy_filter = Config::Get(Config::GFX_ENHANCE_DISABLE_COPY_FILTER);
     int sum;
     if (disable_copy_filter)
     {
@@ -549,17 +556,28 @@ static u32 VerticalFilter(const std::array<u32, 3>& colors,
   return out_color32;
 }
 
-static u32 GammaCorrection(u32 color, const float gamma_rcp)
+// Gamma correction of each 8-bit channel value
+using GammaTable = std::array<u8, 256>;
+
+static GammaTable MakeGammaTable(const float gamma_rcp)
+{
+  GammaTable table;
+  for (int value = 0; value < 256; value++)
+  {
+    table[value] =
+        static_cast<u8>(std::clamp(std::pow(value / 255.0f, gamma_rcp) * 255.0f, 0.0f, 255.0f));
+  }
+  return table;
+}
+
+static u32 GammaCorrection(u32 color, const GammaTable& gamma_table)
 {
   u8 in_colors[4];
   std::memcpy(&in_colors, &color, sizeof(in_colors));
 
   u8 out_color[4];
   for (int i = BLU_C; i <= RED_C; i++)
-  {
-    out_color[i] = static_cast<u8>(
-        std::clamp(std::pow(in_colors[i] / 255.0f, gamma_rcp) * 255.0f, 0.0f, 255.0f));
-  }
+    out_color[i] = gamma_table[in_colors[i]];
 
   u32 out_color32;
   std::memcpy(&out_color32, out_color, sizeof(out_color32));
@@ -631,7 +649,9 @@ void EncodeXFB(u8* xfb_in_ram, u32 memory_stride, const MathUtil::Rectangle<int>
   const bool clamp_top = bp.triggerEFBCopy.clamp_top;
   const bool clamp_bottom = bp.triggerEFBCopy.clamp_bottom;
   const float gamma_rcp = 1.0f / gamma;
+  const GammaTable gamma_table = MakeGammaTable(gamma_rcp);
   const auto filter_coefficients = bp.copyfilter.GetCoefficients();
+  const bool disable_copy_filter = Config::Get(Config::GFX_ENHANCE_DISABLE_COPY_FILTER);
 
   // this assumes copies will always start on an even (YU) pixel and the
   // copy always has an even width, which might not be true.
@@ -667,10 +687,10 @@ void EncodeXFB(u8* xfb_in_ram, u32 memory_stride, const MathUtil::Rectangle<int>
       std::array<u32, 3> colors = {{GetColor(x, y_prev), GetColor(x, y), GetColor(x, y_next)}};
 
       // Vertical Filter (Multisampling resolve, deflicker, brightness)
-      u32 filtered = VerticalFilter(colors, filter_coefficients);
+      u32 filtered = VerticalFilter(colors, filter_coefficients, disable_copy_filter);
 
       // Gamma correction happens here.
-      filtered = GammaCorrection(filtered, gamma_rcp);
+      filtered = GammaCorrection(filtered, gamma_table);
 
       scanline[i] = ConvertColorToYUV(filtered);
     }
