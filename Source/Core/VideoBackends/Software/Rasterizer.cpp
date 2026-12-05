@@ -25,6 +25,8 @@
 
 #if defined(_M_X86_64)
 #include <immintrin.h>
+#elif defined(_M_ARM_64) && defined(_MSC_VER)
+#include <intrin.h>
 #endif
 
 #include "Common/Assert.h"
@@ -262,6 +264,48 @@ inline void SpinPause()
 #endif
 }
 
+// The current thread's host floating-point control state: the control bits of MXCSR on x86-64
+// (not the exception flags), FPCR on ARM64.
+inline u64 GetFloatControl()
+{
+#if defined(_M_X86_64)
+  return _mm_getcsr() & ~u32(0x3f);
+#elif defined(_M_ARM_64) && defined(_MSC_VER)
+  return _ReadStatusReg(ARM64_FPCR);
+#elif defined(_M_ARM_64)
+  u64 fpcr;
+  __asm__ __volatile__("mrs %0, fpcr" : "=r"(fpcr));
+  return fpcr;
+#else
+  return 0;
+#endif
+}
+
+inline void SetFloatControl(u64 control)
+{
+#if defined(_M_X86_64)
+  _mm_setcsr(static_cast<u32>(control) | (_mm_getcsr() & 0x3f));
+#elif defined(_M_ARM_64) && defined(_MSC_VER)
+  _WriteStatusReg(ARM64_FPCR, control);
+#elif defined(_M_ARM_64)
+  __asm__ __volatile__("msr fpcr, %0" : : "r"(control));
+#else
+  (void)control;
+#endif
+}
+
+// The floating-point control state this worker thread has set (see BatchState::float_control).
+thread_local u64 t_float_control = 0;
+
+inline void UseFloatControl(u64 control)
+{
+  if (control != t_float_control)
+  {
+    SetFloatControl(control);
+    t_float_control = control;
+  }
+}
+
 class RasterThreadPool
 {
 public:
@@ -422,6 +466,7 @@ BatchState& RasterThreadPool::AllocateBatch()
 void RasterThreadPool::SubmitBatch(bool snapshot_carry)
 {
   m_current_batch->carry = nullptr;
+  m_current_batch->float_control = GetFloatControl();
   if (m_lanes.empty())
   {
     m_direct = true;
@@ -619,6 +664,7 @@ void RasterThreadPool::MergeCarryState()
 void RasterThreadPool::WorkerMain(int worker_index)
 {
   Common::SetCurrentThreadName(fmt::format("SW Rasterizer {}", worker_index).c_str());
+  t_float_control = GetFloatControl();
 
   const int num_lanes = static_cast<int>(m_lanes.size());
   // Start looking at different lanes, so that workers tend to keep the same lanes.
@@ -728,6 +774,7 @@ void RasterThreadPool::ProcessLane(int lane_index, u64 write)
         }
       }
       ctx.job = &job;
+      UseFloatControl(job.state->float_control);
       RunJob(ctx, lane_index, num_lanes);
       lane.read.store(read + 1, std::memory_order_release);
     }

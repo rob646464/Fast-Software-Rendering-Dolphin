@@ -49,4 +49,9 @@ struct BatchState
   // state a single-threaded rasterizer would have when starting the batch, which every thread
   // loads before rasterizing it. nullptr otherwise.
   const Rasterizer::CarrySnapshot* carry;
+
+  // The GPU thread's host floating-point control state (rounding mode, denormal flushing) when the
+  // batch was submitted, which the worker threads use while rasterizing it, so that they compute
+  // the same results as the GPU thread would (in single-core mode it has the emulated CPU's mode).
+  u64 float_control;
 };
