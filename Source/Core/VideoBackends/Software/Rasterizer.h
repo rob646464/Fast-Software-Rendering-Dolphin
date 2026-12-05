@@ -10,6 +10,12 @@ struct OutputVertexData;
 namespace Rasterizer
 {
 void Init();
+void Shutdown();
+
+// All triangles drawn between BeginBatch and EndBatch share the same GPU state. Rasterization may
+// happen on other threads, but is always complete once EndBatch returns.
+void BeginBatch();
+void EndBatch();
 void ScissorChanged();
 
 void UpdateZSlope(const OutputVertexData* v0, const OutputVertexData* v1,
@@ -17,7 +23,6 @@ void UpdateZSlope(const OutputVertexData* v0, const OutputVertexData* v1,
 void DrawTriangleFrontFace(const OutputVertexData* v0, const OutputVertexData* v1,
                            const OutputVertexData* v2);
 
-void SetTevKonstColors();
 
 struct RasterBlockPixel
 {

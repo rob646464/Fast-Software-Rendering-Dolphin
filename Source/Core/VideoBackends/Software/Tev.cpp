@@ -389,7 +389,7 @@ void Tev::Draw()
   ASSERT(Position[0] >= 0 && Position[0] < s32(EFB_WIDTH));
   ASSERT(Position[1] >= 0 && Position[1] < s32(EFB_HEIGHT));
 
-  INCSTAT(g_stats.this_frame.tev_pixels_in);
+  counters.tev_pixels_in++;
 
   auto& system = Core::System::GetInstance();
   auto& pixel_shader_manager = system.GetPixelShaderManager();
@@ -663,23 +663,45 @@ void Tev::Draw()
   if (bpmem.GetEmulatedZ() == EmulatedZ::Late)
   {
     // TODO: Check against hw if these values get incremented even if depth testing is disabled
-    EfbInterface::IncPerfCounterQuadCount(PQ_ZCOMP_INPUT);
+    IncPerfCounterQuadCount(PQ_ZCOMP_INPUT);
 
     if (!EfbInterface::ZCompare(Position[0], Position[1], Position[2]))
       return;
 
-    EfbInterface::IncPerfCounterQuadCount(PQ_ZCOMP_OUTPUT);
+    IncPerfCounterQuadCount(PQ_ZCOMP_OUTPUT);
   }
 
   // The GC/Wii GPU rasterizes in 2x2 pixel groups, so bounding box values will be rounded to the
   // extents of these groups, rather than the exact pixel.
-  BBoxManager::Update(static_cast<u16>(Position[0] & ~1), static_cast<u16>(Position[0] | 1),
-                      static_cast<u16>(Position[1] & ~1), static_cast<u16>(Position[1] | 1));
+  counters.bbox_updated = true;
+  counters.bbox_left = std::min(counters.bbox_left, static_cast<u16>(Position[0] & ~1));
+  counters.bbox_right = std::max(counters.bbox_right, static_cast<u16>(Position[0] | 1));
+  counters.bbox_top = std::min(counters.bbox_top, static_cast<u16>(Position[1] & ~1));
+  counters.bbox_bottom = std::max(counters.bbox_bottom, static_cast<u16>(Position[1] | 1));
 
-  INCSTAT(g_stats.this_frame.tev_pixels_out);
-  EfbInterface::IncPerfCounterQuadCount(PQ_BLEND_INPUT);
+  counters.tev_pixels_out++;
+  IncPerfCounterQuadCount(PQ_BLEND_INPUT);
 
   EfbInterface::BlendTev(Position[0], Position[1], output);
+}
+
+void Tev::CopyCarryStateFrom(const Tev& other)
+{
+  Reg = other.Reg;
+  RawTexColor = other.RawTexColor;
+  TexColor = other.TexColor;
+  RasColor = other.RasColor;
+  StageKonst = other.StageKonst;
+  AlphaBump = other.AlphaBump;
+  std::memcpy(IndirectTex, other.IndirectTex, sizeof(IndirectTex));
+  TexCoord = other.TexCoord;
+  std::memcpy(Position, other.Position, sizeof(Position));
+  std::memcpy(Color, other.Color, sizeof(Color));
+  std::memcpy(Uv, other.Uv, sizeof(Uv));
+  std::memcpy(IndirectLod, other.IndirectLod, sizeof(IndirectLod));
+  std::memcpy(IndirectLinear, other.IndirectLinear, sizeof(IndirectLinear));
+  std::memcpy(TextureLod, other.TextureLod, sizeof(TextureLod));
+  std::memcpy(TextureLinear, other.TextureLinear, sizeof(TextureLinear));
 }
 
 void Tev::SetKonstColors()

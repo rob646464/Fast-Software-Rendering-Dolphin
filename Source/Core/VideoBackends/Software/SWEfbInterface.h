@@ -58,6 +58,7 @@ void EncodeXFB(u8* xfb_in_ram, u32 memory_stride, const MathUtil::Rectangle<int>
 u32 GetPerfQueryResult(PerfQueryType type);
 void ResetPerfQuery();
 void IncPerfCounterQuadCount(PerfQueryType type);
+void AddPerfCounterQuadCalls(PerfQueryType type, u32 num_calls);
 }  // namespace EfbInterface
 
 namespace SW

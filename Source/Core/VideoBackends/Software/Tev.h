@@ -7,6 +7,7 @@
 
 #include "Common/EnumMap.h"
 #include "VideoCommon/BPMemory.h"
+#include "VideoCommon/PerfQueryBase.h"
 
 class Tev
 {
@@ -229,6 +230,31 @@ public:
     GRN_C,
     RED_C
   };
+
+  // Side effects of drawing that touch global state are accumulated here instead, so that
+  // several Tev instances can be used concurrently from different threads. They are folded into
+  // the global state by the rasterizer (see Rasterizer::MergeThreadCounters) in a way that gives
+  // exactly the same results as updating the globals directly.
+  struct Counters
+  {
+    std::array<u32, PQ_NUM_MEMBERS> perf_quad_calls{};
+    u32 rasterized_pixels = 0;
+    u32 tev_pixels_in = 0;
+    u32 tev_pixels_out = 0;
+    bool bbox_updated = false;
+    u16 bbox_left = 0xffff;
+    u16 bbox_right = 0;
+    u16 bbox_top = 0xffff;
+    u16 bbox_bottom = 0;
+  };
+  Counters counters;
+
+  void IncPerfCounterQuadCount(PerfQueryType type) { counters.perf_quad_calls[type]++; }
+
+  // Copies all per-pixel state (everything except the counters and the konst colors). Values
+  // that a pixel reads without having set them itself come from the previously drawn pixel; this
+  // lets the rasterizer hand that state over between threads.
+  void CopyCarryStateFrom(const Tev& other);
 
   void SetKonstColors();
   void Draw();

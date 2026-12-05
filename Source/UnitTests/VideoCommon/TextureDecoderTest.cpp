@@ -7,6 +7,7 @@
 #include <random>
 #include <span>
 #include <string_view>
+#include <vector>
 
 #include <fmt/format.h>
 #include <gtest/gtest.h>
@@ -225,4 +226,93 @@ TEST_F(TextureDecoderTest, C14X2_RGB5A3)
 TEST_F(TextureDecoderTest, CMPR)
 {
   TestTextures(TextureFormat::CMPR, TLUTFormat::IA8, "CMPR");
+}
+
+// The software renderer caches decoded textures keyed by a hash of the bytes that the per-texel
+// decoder can read. Check that TexDecoder_DecodeTexel never reads image data beyond the size of
+// the image rounded up to whole blocks, or palette data beyond TexDecoder_GetPaletteSize.
+TEST(TextureDecoderReadBoundsTest, DecodeTexelStaysWithinTextureSize)
+{
+  static constexpr std::array formats = {
+      TextureFormat::I4,     TextureFormat::I8,    TextureFormat::IA4, TextureFormat::IA8,
+      TextureFormat::RGB565, TextureFormat::RGB5A3, TextureFormat::RGBA8, TextureFormat::C4,
+      TextureFormat::C8,     TextureFormat::C14X2, TextureFormat::CMPR};
+  static constexpr std::array sizes = {1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 33, 64, 100, 255, 1024};
+  static constexpr std::array tlut_formats = {TLUTFormat::IA8, TLUTFormat::RGB565,
+                                              TLUTFormat::RGB5A3};
+
+  std::mt19937 rng(1234);
+  std::vector<u8> tlut(32768);
+  for (u8& byte : tlut)
+    byte = static_cast<u8>(rng());
+
+  for (const TextureFormat format : formats)
+  {
+    for (const int width : sizes)
+    {
+      for (const int height : sizes)
+      {
+        if (width * height > 256 * 256 && width != height)
+          continue;
+        const int block_width = TexDecoder_GetBlockWidthInTexels(format);
+        const int block_height = TexDecoder_GetBlockHeightInTexels(format);
+        const size_t size = size_t((width + block_width - 1) / block_width) * block_width *
+                            size_t((height + block_height - 1) / block_height) * block_height *
+                            TexDecoder_GetTexelSizeInNibbles(format) / 2;
+        std::vector<u8> image(size + 4096);
+        for (u8& byte : image)
+          byte = static_cast<u8>(rng());
+        const std::span<const u8> full(image);
+        const std::span<const u8> bounded = full.first(size);
+        const std::span<const u8> full_tlut(tlut);
+        const std::span<const u8> bounded_tlut =
+            full_tlut.first(static_cast<size_t>(TexDecoder_GetPaletteSize(format)));
+        const TLUTFormat tlut_format = tlut_formats[(width + height) % tlut_formats.size()];
+
+        for (int t = 0; t < height; t++)
+        {
+          for (int s = 0; s < width; s++)
+          {
+            u32 a = 0, b = 0;
+            TexDecoder_DecodeTexel(reinterpret_cast<u8*>(&a), full, s, t, width - 1, format,
+                                   full_tlut, tlut_format);
+            TexDecoder_DecodeTexel(reinterpret_cast<u8*>(&b), bounded, s, t, width - 1, format,
+                                   IsColorIndexed(format) ? bounded_tlut : full_tlut, tlut_format);
+            ASSERT_EQ(a, b) << fmt::format("format {} size {}x{} texel {},{}",
+                                           static_cast<int>(format), width, height, s, t);
+          }
+        }
+      }
+    }
+  }
+
+  // RGBA8 from TMEM: two halves of 4x4 blocks with 2 bytes per texel.
+  for (const int width : sizes)
+  {
+    for (const int height : sizes)
+    {
+      if (width * height > 256 * 256 && width != height)
+        continue;
+      const size_t half_size = size_t((width + 3) / 4) * size_t((height + 3) / 4) * 32;
+      std::vector<u8> ar(half_size + 4096), gb(half_size + 4096);
+      for (u8& byte : ar)
+        byte = static_cast<u8>(rng());
+      for (u8& byte : gb)
+        byte = static_cast<u8>(rng());
+      const std::span<const u8> full_ar(ar), full_gb(gb);
+      for (int t = 0; t < height; t++)
+      {
+        for (int s = 0; s < width; s++)
+        {
+          u32 a = 0, b = 0;
+          TexDecoder_DecodeTexelRGBA8FromTmem(reinterpret_cast<u8*>(&a), full_ar, full_gb, s, t,
+                                              width - 1);
+          TexDecoder_DecodeTexelRGBA8FromTmem(reinterpret_cast<u8*>(&b),
+                                              full_ar.first(half_size), full_gb.first(half_size),
+                                              s, t, width - 1);
+          ASSERT_EQ(a, b) << fmt::format("size {}x{} texel {},{}", width, height, s, t);
+        }
+      }
+    }
+  }
 }

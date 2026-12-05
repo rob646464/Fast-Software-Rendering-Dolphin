@@ -7,6 +7,11 @@
 
 namespace TextureSampler
 {
+// Must be called before rasterizing a batch (while no rasterization is in progress).
+void BeginBatch();
+// Frees all decoded textures.
+void ClearCache();
+
 void Sample(s32 s, s32 t, s32 lod, bool linear, u8 texmap, u8* sample);
 
 void SampleMip(s32 s, s32 t, s32 mip, bool linear, u8 texmap, u8* sample);

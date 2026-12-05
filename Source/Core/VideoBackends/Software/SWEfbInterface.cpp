@@ -43,6 +43,21 @@ static inline u32 GetDepthOffset(u16 x, u16 y)
   return (x + y * EFB_WIDTH) * 3 + depth_buffer_start;
 }
 
+// Each EFB pixel occupies 3 bytes. Only those 3 bytes are read and written, so that pixels
+// owned by different rasterizer threads never share a memory access (the 4th byte of the last
+// pixel of a row is the first byte of the next row).
+static inline u32 Read24(u32 offset)
+{
+  u32 value = 0;
+  std::memcpy(&value, &efb[offset], 3);
+  return value;
+}
+
+static inline void Write24(u32 offset, u32 value)
+{
+  std::memcpy(&efb[offset], &value, 3);
+}
+
 static void SetPixelAlphaOnly(u32 offset, u8 a)
 {
   switch (bpmem.zcontrol.pixel_format)
@@ -55,10 +70,10 @@ static void SetPixelAlphaOnly(u32 offset, u8 a)
   case PixelFormat::RGBA6_Z24:
   {
     u32 a32 = a;
-    u32* dst = (u32*)&efb[offset];
-    u32 val = *dst & 0xffffffc0;
+    const u32 old = Read24(offset);
+    u32 val = old & 0xffffffc0;
     val |= (a32 >> 2) & 0x0000003f;
-    *dst = val;
+    Write24(offset, val);
   }
   break;
   default:
@@ -75,31 +90,31 @@ static void SetPixelColorOnly(u32 offset, u8* rgb)
   case PixelFormat::Z24:
   {
     u32 src = *(u32*)rgb;
-    u32* dst = (u32*)&efb[offset];
-    u32 val = *dst & 0xff000000;
+    const u32 old = Read24(offset);
+    u32 val = old & 0xff000000;
     val |= src >> 8;
-    *dst = val;
+    Write24(offset, val);
   }
   break;
   case PixelFormat::RGBA6_Z24:
   {
     u32 src = *(u32*)rgb;
-    u32* dst = (u32*)&efb[offset];
-    u32 val = *dst & 0xff00003f;
+    const u32 old = Read24(offset);
+    u32 val = old & 0xff00003f;
     val |= (src >> 4) & 0x00000fc0;  // blue
     val |= (src >> 6) & 0x0003f000;  // green
     val |= (src >> 8) & 0x00fc0000;  // red
-    *dst = val;
+    Write24(offset, val);
   }
   break;
   case PixelFormat::RGB565_Z16:
   {
     // TODO: RGB565_Z16 is not supported correctly yet
     u32 src = *(u32*)rgb;
-    u32* dst = (u32*)&efb[offset];
-    u32 val = *dst & 0xff000000;
+    const u32 old = Read24(offset);
+    u32 val = old & 0xff000000;
     val |= src >> 8;
-    *dst = val;
+    Write24(offset, val);
   }
   break;
   default:
@@ -116,32 +131,32 @@ static void SetPixelAlphaColor(u32 offset, u8* color)
   case PixelFormat::Z24:
   {
     u32 src = *(u32*)color;
-    u32* dst = (u32*)&efb[offset];
-    u32 val = *dst & 0xff000000;
+    const u32 old = Read24(offset);
+    u32 val = old & 0xff000000;
     val |= src >> 8;
-    *dst = val;
+    Write24(offset, val);
   }
   break;
   case PixelFormat::RGBA6_Z24:
   {
     u32 src = *(u32*)color;
-    u32* dst = (u32*)&efb[offset];
-    u32 val = *dst & 0xff000000;
+    const u32 old = Read24(offset);
+    u32 val = old & 0xff000000;
     val |= (src >> 2) & 0x0000003f;  // alpha
     val |= (src >> 4) & 0x00000fc0;  // blue
     val |= (src >> 6) & 0x0003f000;  // green
     val |= (src >> 8) & 0x00fc0000;  // red
-    *dst = val;
+    Write24(offset, val);
   }
   break;
   case PixelFormat::RGB565_Z16:
   {
     // TODO: RGB565_Z16 is not supported correctly yet
     u32 src = *(u32*)color;
-    u32* dst = (u32*)&efb[offset];
-    u32 val = *dst & 0xff000000;
+    const u32 old = Read24(offset);
+    u32 val = old & 0xff000000;
     val |= src >> 8;
-    *dst = val;
+    Write24(offset, val);
   }
   break;
   default:
@@ -152,8 +167,7 @@ static void SetPixelAlphaColor(u32 offset, u8* color)
 
 static u32 GetPixelColor(u32 offset)
 {
-  u32 src;
-  std::memcpy(&src, &efb[offset], sizeof(u32));
+  const u32 src = Read24(offset);
 
   switch (bpmem.zcontrol.pixel_format)
   {
@@ -185,19 +199,19 @@ static void SetPixelDepth(u32 offset, u32 depth)
   case PixelFormat::RGBA6_Z24:
   case PixelFormat::Z24:
   {
-    u32* dst = (u32*)&efb[offset];
-    u32 val = *dst & 0xff000000;
+    const u32 old = Read24(offset);
+    u32 val = old & 0xff000000;
     val |= depth & 0x00ffffff;
-    *dst = val;
+    Write24(offset, val);
   }
   break;
   case PixelFormat::RGB565_Z16:
   {
     // TODO: RGB565_Z16 is not supported correctly yet
-    u32* dst = (u32*)&efb[offset];
-    u32 val = *dst & 0xff000000;
+    const u32 old = Read24(offset);
+    u32 val = old & 0xff000000;
     val |= depth & 0x00ffffff;
-    *dst = val;
+    Write24(offset, val);
   }
   break;
   default:
@@ -216,13 +230,13 @@ static u32 GetPixelDepth(u32 offset)
   case PixelFormat::RGBA6_Z24:
   case PixelFormat::Z24:
   {
-    depth = (*(u32*)&efb[offset]) & 0x00ffffff;
+    depth = Read24(offset);
   }
   break;
   case PixelFormat::RGB565_Z16:
   {
     // TODO: RGB565_Z16 is not supported correctly yet
-    depth = (*(u32*)&efb[offset]) & 0x00ffffff;
+    depth = Read24(offset);
   }
   break;
   default:
@@ -743,17 +757,23 @@ void ResetPerfQuery()
   perf_values = {};
 }
 
+// NOTE: hardware doesn't process individual pixels but quads instead.
+// Current software renderer architecture works on pixels though, so
+// we have this "quad" hack here to only increment the registers on
+// every fourth rendered pixel
+static std::array<u32, PQ_NUM_MEMBERS> perf_quad;
+
 void IncPerfCounterQuadCount(PerfQueryType type)
 {
-  // NOTE: hardware doesn't process individual pixels but quads instead.
-  // Current software renderer architecture works on pixels though, so
-  // we have this "quad" hack here to only increment the registers on
-  // every fourth rendered pixel
-  static u32 quad[PQ_NUM_MEMBERS];
-  if (++quad[type] != 3)
-    return;
-  quad[type] = 0;
-  ++perf_values[type];
+  AddPerfCounterQuadCalls(type, 1);
+}
+
+// Equivalent to calling IncPerfCounterQuadCount(type) num_calls times.
+void AddPerfCounterQuadCalls(PerfQueryType type, u32 num_calls)
+{
+  const u64 total = u64(perf_quad[type]) + num_calls;
+  perf_values[type] += static_cast<u32>(total / 3);
+  perf_quad[type] = static_cast<u32>(total % 3);
 }
 }  // namespace EfbInterface
 

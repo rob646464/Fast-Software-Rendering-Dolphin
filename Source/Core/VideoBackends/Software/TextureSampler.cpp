@@ -4,6 +4,12 @@
 #include "VideoBackends/Software/TextureSampler.h"
 
 #include <algorithm>
+#include <array>
+#include <atomic>
+#include <cstring>
+#include <mutex>
+#include <unordered_map>
+#include <vector>
 #include <span>
 
 #include "Common/CommonTypes.h"
@@ -14,6 +20,9 @@
 
 #include "VideoCommon/BPMemory.h"
 #include "VideoCommon/TextureDecoder.h"
+
+#define XXH_STATIC_LINKING_ONLY
+#include <xxhash.h>
 
 #define ALLOW_MIPMAP 1
 
@@ -114,23 +123,38 @@ void Sample(s32 s, s32 t, s32 lod, bool linear, u8 texmap, u8* sample)
   }
 }
 
-void SampleMip(s32 s, s32 t, s32 mip, bool linear, u8 texmap, u8* sample)
+namespace
 {
-  auto texUnit = bpmem.tex.GetUnit(texmap);
-
-  const TexMode0& tm0 = texUnit.texMode0;
-  const TexImage0& ti0 = texUnit.texImage0;
-  const TexTLUT& texTlut = texUnit.texTlut;
-  const TextureFormat texfmt = ti0.format;
-  const TLUTFormat tlutfmt = texTlut.tlut_format;
-
+// Where the texels of a given mip level of a texture come from, exactly as seen by the sampler.
+struct LevelSource
+{
+  TextureFormat texfmt;
+  TLUTFormat tlutfmt;
+  bool rgba8_from_tmem;
+  int image_width_minus_1;
+  int image_height_minus_1;
   std::span<const u8> image_src;
   std::span<const u8> image_src_odd;
+  std::span<const u8> tlut;
+};
+
+LevelSource GetLevelSource(u8 texmap, s32 mip)
+{
+  auto texUnit = bpmem.tex.GetUnit(texmap);
+  const TexImage0& ti0 = texUnit.texImage0;
+  const TexTLUT& texTlut = texUnit.texTlut;
+
+  LevelSource src;
+  src.texfmt = ti0.format;
+  src.tlutfmt = texTlut.tlut_format;
+  src.rgba8_from_tmem =
+      src.texfmt == TextureFormat::RGBA8 && texUnit.texImage1.cache_manually_managed;
+
   if (texUnit.texImage1.cache_manually_managed)
   {
-    image_src = TexDecoder_GetTmemSpan(texUnit.texImage1.tmem_even * TMEM_LINE_SIZE);
-    if (texfmt == TextureFormat::RGBA8)
-      image_src_odd = TexDecoder_GetTmemSpan(texUnit.texImage2.tmem_odd * TMEM_LINE_SIZE);
+    src.image_src = TexDecoder_GetTmemSpan(texUnit.texImage1.tmem_even * TMEM_LINE_SIZE);
+    if (src.texfmt == TextureFormat::RGBA8)
+      src.image_src_odd = TexDecoder_GetTmemSpan(texUnit.texImage2.tmem_odd * TMEM_LINE_SIZE);
   }
   else
   {
@@ -138,30 +162,28 @@ void SampleMip(s32 s, s32 t, s32 mip, bool linear, u8 texmap, u8* sample)
     auto& memory = system.GetMemory();
 
     const u32 imageBase = texUnit.texImage3.image_base << 5;
-    image_src = memory.GetSpanForAddress(imageBase);
+    src.image_src = memory.GetSpanForAddress(imageBase);
   }
 
-  int image_width_minus_1 = ti0.width;
-  int image_height_minus_1 = ti0.height;
+  src.image_width_minus_1 = ti0.width;
+  src.image_height_minus_1 = ti0.height;
 
   const int tlutAddress = texTlut.tmem_offset << 9;
-  const std::span<const u8> tlut = TexDecoder_GetTmemSpan(tlutAddress);
+  src.tlut = TexDecoder_GetTmemSpan(tlutAddress);
 
   // reduce sample location and texture size to mip level
   // move texture pointer to mip location
   if (mip)
   {
-    int mipWidth = image_width_minus_1 + 1;
-    int mipHeight = image_height_minus_1 + 1;
+    int mipWidth = src.image_width_minus_1 + 1;
+    int mipHeight = src.image_height_minus_1 + 1;
 
-    const int fmtWidth = TexDecoder_GetBlockWidthInTexels(texfmt);
-    const int fmtHeight = TexDecoder_GetBlockHeightInTexels(texfmt);
-    const int fmtDepth = TexDecoder_GetTexelSizeInNibbles(texfmt);
+    const int fmtWidth = TexDecoder_GetBlockWidthInTexels(src.texfmt);
+    const int fmtHeight = TexDecoder_GetBlockHeightInTexels(src.texfmt);
+    const int fmtDepth = TexDecoder_GetTexelSizeInNibbles(src.texfmt);
 
-    image_width_minus_1 >>= mip;
-    image_height_minus_1 >>= mip;
-    s >>= mip;
-    t >>= mip;
+    src.image_width_minus_1 >>= mip;
+    src.image_height_minus_1 >>= mip;
 
     while (mip)
     {
@@ -169,11 +191,248 @@ void SampleMip(s32 s, s32 t, s32 mip, bool linear, u8 texmap, u8* sample)
       mipHeight = std::max(mipHeight, fmtHeight);
       const u32 size = (mipWidth * mipHeight * fmtDepth) >> 1;
 
-      image_src = Common::SafeSubspan(image_src, size);
+      src.image_src = Common::SafeSubspan(src.image_src, size);
       mipWidth >>= 1;
       mipHeight >>= 1;
       mip--;
     }
+  }
+
+  return src;
+}
+
+inline void DecodeTexel(const LevelSource& src, int s, int t, u8* texel)
+{
+  if (!src.rgba8_from_tmem)
+  {
+    TexDecoder_DecodeTexel(texel, src.image_src, s, t, src.image_width_minus_1, src.texfmt,
+                           src.tlut, src.tlutfmt);
+  }
+  else
+  {
+    TexDecoder_DecodeTexelRGBA8FromTmem(texel, src.image_src, src.image_src_odd, s, t,
+                                        src.image_width_minus_1);
+  }
+}
+
+// Decoded textures, in the spirit of PCSX2's GSTextureCacheSW. Instead of decoding up to 8 texels
+// for every sample, each mip level that is sampled during a batch is decoded once (with exactly
+// the same per-texel decoder) into a linear array of texels.
+//
+// Entries are keyed by a hash of every byte that the decoder could read for that level (texture
+// data and palette), along with all other decoding parameters, so a texture whose contents change
+// in memory is simply treated as a new texture.
+struct DecodedLevel
+{
+  std::vector<u32> texels;
+  int width;
+  int height;
+  u64 last_used_batch = 0;
+};
+
+struct LevelKey
+{
+  XXH128_hash_t hash;
+  bool operator==(const LevelKey& other) const
+  {
+    return hash.low64 == other.hash.low64 && hash.high64 == other.hash.high64;
+  }
+};
+
+struct LevelKeyHasher
+{
+  size_t operator()(const LevelKey& key) const { return static_cast<size_t>(key.hash.low64); }
+};
+
+constexpr int MAX_MIP_SLOTS = 20;
+constexpr size_t MAX_CACHE_BYTES = 256 * 1024 * 1024;
+
+std::mutex s_cache_mutex;
+std::unordered_map<LevelKey, DecodedLevel, LevelKeyHasher> s_cache;
+size_t s_cache_bytes = 0;
+u64 s_batch_counter = 0;
+
+// Levels resolved for the current batch. Reset in BeginBatch, filled lazily by whichever
+// rasterizer thread samples a level first.
+std::array<std::array<std::atomic<const DecodedLevel*>, MAX_MIP_SLOTS>, 8> s_batch_levels;
+
+// The size of an image in the given format, rounded up to whole blocks. The per-texel decoder
+// never reads beyond this (see TextureDecoderReadBoundsTest).
+size_t GetSizeInWholeBlocks(int width, int height, TextureFormat format)
+{
+  const int block_width = TexDecoder_GetBlockWidthInTexels(format);
+  const int block_height = TexDecoder_GetBlockHeightInTexels(format);
+  const size_t padded_width = size_t((width + block_width - 1) / block_width) * block_width;
+  const size_t padded_height = size_t((height + block_height - 1) / block_height) * block_height;
+  return padded_width * padded_height * TexDecoder_GetTexelSizeInNibbles(format) / 2;
+}
+
+size_t GetReadableSize(std::span<const u8> span, size_t size)
+{
+  return std::min(span.size(), size);
+}
+
+const DecodedLevel* LookupLevel(u8 texmap, s32 mip)
+{
+  const LevelSource src = GetLevelSource(texmap, mip);
+  const int width = src.image_width_minus_1 + 1;
+  const int height = src.image_height_minus_1 + 1;
+
+  // Hash all of the inputs of the decoder.
+  XXH3_state_t state;
+  XXH3_128bits_reset(&state);
+  struct
+  {
+    u32 texfmt;
+    u32 tlutfmt;
+    u32 rgba8_from_tmem;
+    s32 width_minus_1;
+    s32 height_minus_1;
+    u32 image_size;
+    u32 image_odd_size;
+    u32 tlut_size;
+  } hashed_params = {
+      static_cast<u32>(src.texfmt),
+      static_cast<u32>(src.tlutfmt),
+      src.rgba8_from_tmem,
+      src.image_width_minus_1,
+      src.image_height_minus_1,
+      0,
+      0,
+      0,
+  };
+  std::span<const u8> image, image_odd, tlut;
+  if (src.rgba8_from_tmem)
+  {
+    // Both halves are laid out as 4x4 blocks of 2 bytes per texel.
+    const size_t half_size = size_t((width + 3) / 4) * size_t((height + 3) / 4) * 32;
+    image = src.image_src.first(GetReadableSize(src.image_src, half_size));
+    image_odd = src.image_src_odd.first(GetReadableSize(src.image_src_odd, half_size));
+  }
+  else
+  {
+    const size_t size = GetSizeInWholeBlocks(width, height, src.texfmt);
+    image = src.image_src.first(GetReadableSize(src.image_src, size));
+    if (IsColorIndexed(src.texfmt))
+    {
+      const size_t tlut_size = TexDecoder_GetPaletteSize(src.texfmt);
+      tlut = src.tlut.first(GetReadableSize(src.tlut, tlut_size));
+    }
+  }
+  hashed_params.image_size = static_cast<u32>(image.size());
+  hashed_params.image_odd_size = static_cast<u32>(image_odd.size());
+  hashed_params.tlut_size = static_cast<u32>(tlut.size());
+  XXH3_128bits_update(&state, &hashed_params, sizeof(hashed_params));
+  XXH3_128bits_update(&state, image.data(), image.size());
+  XXH3_128bits_update(&state, image_odd.data(), image_odd.size());
+  XXH3_128bits_update(&state, tlut.data(), tlut.size());
+  const LevelKey key{XXH3_128bits_digest(&state)};
+
+  std::lock_guard lock(s_cache_mutex);
+
+  auto it = s_cache.find(key);
+  if (it == s_cache.end())
+  {
+    // Decode exactly the spans that were hashed (reads beyond them yield zero, just as reads
+    // beyond the end of the original spans do).
+    LevelSource hashed_src = src;
+    hashed_src.image_src = image;
+    hashed_src.image_src_odd = image_odd;
+    if (IsColorIndexed(src.texfmt))
+      hashed_src.tlut = tlut;
+
+    DecodedLevel level;
+    level.width = width;
+    level.height = height;
+    level.texels.resize(size_t(width) * size_t(height));
+    for (int t = 0; t < height; t++)
+    {
+      for (int s = 0; s < width; s++)
+      {
+        DecodeTexel(hashed_src, s, t,
+                    reinterpret_cast<u8*>(&level.texels[size_t(t) * size_t(width) + s]));
+      }
+    }
+    s_cache_bytes += level.texels.size() * sizeof(u32);
+    it = s_cache.emplace(key, std::move(level)).first;
+  }
+  it->second.last_used_batch = s_batch_counter;
+  return &it->second;
+}
+
+inline const DecodedLevel& GetLevel(u8 texmap, s32 mip)
+{
+  if (mip < MAX_MIP_SLOTS) [[likely]]
+  {
+    std::atomic<const DecodedLevel*>& slot = s_batch_levels[texmap][mip];
+    const DecodedLevel* level = slot.load(std::memory_order_acquire);
+    if (!level) [[unlikely]]
+    {
+      level = LookupLevel(texmap, mip);
+      slot.store(level, std::memory_order_release);
+    }
+    return *level;
+  }
+
+  // Not reachable with valid LODs, but stay correct anyway.
+  return *LookupLevel(texmap, mip);
+}
+
+inline void FetchTexel(const DecodedLevel& level, int s, int t, u8* texel)
+{
+  std::memcpy(texel, &level.texels[size_t(t) * size_t(level.width) + s], sizeof(u32));
+}
+}  // namespace
+
+void BeginBatch()
+{
+  // Called while no rasterization is in progress.
+  for (auto& texmap_levels : s_batch_levels)
+  {
+    for (auto& slot : texmap_levels)
+      slot.store(nullptr, std::memory_order_relaxed);
+  }
+
+  s_batch_counter++;
+
+  if (s_cache_bytes > MAX_CACHE_BYTES)
+  {
+    // Evict everything that wasn't used recently.
+    std::erase_if(s_cache, [](const auto& item) {
+      if (s_batch_counter - item.second.last_used_batch < 1000)
+        return false;
+      s_cache_bytes -= item.second.texels.size() * sizeof(u32);
+      return true;
+    });
+    if (s_cache_bytes > MAX_CACHE_BYTES)
+    {
+      s_cache.clear();
+      s_cache_bytes = 0;
+    }
+  }
+}
+
+void ClearCache()
+{
+  BeginBatch();
+  s_cache.clear();
+  s_cache_bytes = 0;
+}
+
+void SampleMip(s32 s, s32 t, s32 mip, bool linear, u8 texmap, u8* sample)
+{
+  auto texUnit = bpmem.tex.GetUnit(texmap);
+  const TexMode0& tm0 = texUnit.texMode0;
+
+  const DecodedLevel& level = GetLevel(texmap, mip);
+  const int image_width = level.width;
+  const int image_height = level.height;
+
+  // reduce sample location to mip level
+  if (mip)
+  {
+    s >>= mip;
+    t >>= mip;
   }
 
   if (linear)
@@ -196,47 +455,22 @@ void SampleMip(s32 s, s32 t, s32 mip, bool linear, u8 texmap, u8* sample)
     u8 sampledTex[4];
     u32 texel[4];
 
-    WrapCoord(&imageS, tm0.wrap_s, image_width_minus_1 + 1);
-    WrapCoord(&imageT, tm0.wrap_t, image_height_minus_1 + 1);
-    WrapCoord(&imageSPlus1, tm0.wrap_s, image_width_minus_1 + 1);
-    WrapCoord(&imageTPlus1, tm0.wrap_t, image_height_minus_1 + 1);
+    WrapCoord(&imageS, tm0.wrap_s, image_width);
+    WrapCoord(&imageT, tm0.wrap_t, image_height);
+    WrapCoord(&imageSPlus1, tm0.wrap_s, image_width);
+    WrapCoord(&imageTPlus1, tm0.wrap_t, image_height);
 
-    if (!(texfmt == TextureFormat::RGBA8 && texUnit.texImage1.cache_manually_managed))
-    {
-      TexDecoder_DecodeTexel(sampledTex, image_src, imageS, imageT, image_width_minus_1, texfmt,
-                             tlut, tlutfmt);
-      SetTexel(sampledTex, texel, (128 - fractS) * (128 - fractT));
+    FetchTexel(level, imageS, imageT, sampledTex);
+    SetTexel(sampledTex, texel, (128 - fractS) * (128 - fractT));
 
-      TexDecoder_DecodeTexel(sampledTex, image_src, imageSPlus1, imageT, image_width_minus_1,
-                             texfmt, tlut, tlutfmt);
-      AddTexel(sampledTex, texel, (fractS) * (128 - fractT));
+    FetchTexel(level, imageSPlus1, imageT, sampledTex);
+    AddTexel(sampledTex, texel, (fractS) * (128 - fractT));
 
-      TexDecoder_DecodeTexel(sampledTex, image_src, imageS, imageTPlus1, image_width_minus_1,
-                             texfmt, tlut, tlutfmt);
-      AddTexel(sampledTex, texel, (128 - fractS) * (fractT));
+    FetchTexel(level, imageS, imageTPlus1, sampledTex);
+    AddTexel(sampledTex, texel, (128 - fractS) * (fractT));
 
-      TexDecoder_DecodeTexel(sampledTex, image_src, imageSPlus1, imageTPlus1, image_width_minus_1,
-                             texfmt, tlut, tlutfmt);
-      AddTexel(sampledTex, texel, (fractS) * (fractT));
-    }
-    else
-    {
-      TexDecoder_DecodeTexelRGBA8FromTmem(sampledTex, image_src, image_src_odd, imageS, imageT,
-                                          image_width_minus_1);
-      SetTexel(sampledTex, texel, (128 - fractS) * (128 - fractT));
-
-      TexDecoder_DecodeTexelRGBA8FromTmem(sampledTex, image_src, image_src_odd, imageSPlus1, imageT,
-                                          image_width_minus_1);
-      AddTexel(sampledTex, texel, (fractS) * (128 - fractT));
-
-      TexDecoder_DecodeTexelRGBA8FromTmem(sampledTex, image_src, image_src_odd, imageS, imageTPlus1,
-                                          image_width_minus_1);
-      AddTexel(sampledTex, texel, (128 - fractS) * (fractT));
-
-      TexDecoder_DecodeTexelRGBA8FromTmem(sampledTex, image_src, image_src_odd, imageSPlus1,
-                                          imageTPlus1, image_width_minus_1);
-      AddTexel(sampledTex, texel, (fractS) * (fractT));
-    }
+    FetchTexel(level, imageSPlus1, imageTPlus1, sampledTex);
+    AddTexel(sampledTex, texel, (fractS) * (fractT));
 
     sample[0] = (u8)(texel[0] >> 14);
     sample[1] = (u8)(texel[1] >> 14);
@@ -250,19 +484,10 @@ void SampleMip(s32 s, s32 t, s32 mip, bool linear, u8 texmap, u8* sample)
     int imageT = t >> 7;
 
     // nearest neighbor sampling
-    WrapCoord(&imageS, tm0.wrap_s, image_width_minus_1 + 1);
-    WrapCoord(&imageT, tm0.wrap_t, image_height_minus_1 + 1);
+    WrapCoord(&imageS, tm0.wrap_s, image_width);
+    WrapCoord(&imageT, tm0.wrap_t, image_height);
 
-    if (!(texfmt == TextureFormat::RGBA8 && texUnit.texImage1.cache_manually_managed))
-    {
-      TexDecoder_DecodeTexel(sample, image_src, imageS, imageT, image_width_minus_1, texfmt, tlut,
-                             tlutfmt);
-    }
-    else
-    {
-      TexDecoder_DecodeTexelRGBA8FromTmem(sample, image_src, image_src_odd, imageS, imageT,
-                                          image_width_minus_1);
-    }
+    FetchTexel(level, imageS, imageT, sample);
   }
 }
 }  // namespace TextureSampler

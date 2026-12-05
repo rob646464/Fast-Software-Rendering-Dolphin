@@ -38,7 +38,7 @@ PUBLIC
   common
   videocommon
 PRIVATE
-  xxhash::xxhash  # BENCH-ONLY
+  xxhash::xxhash
 )
 
 if(MSVC)
