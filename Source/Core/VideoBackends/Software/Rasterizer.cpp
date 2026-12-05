@@ -294,6 +294,7 @@ private:
   u64 m_job_order = 0;
   u64 m_write_local = 0;
   u64 m_last_notify = 0;
+  u64 m_known_done = 0;  // every lane has processed at least this many jobs
 
   alignas(64) std::atomic<u64> m_write{0};
   alignas(64) std::atomic<u32> m_sleepers{0};
@@ -341,6 +342,7 @@ void RasterThreadPool::Start(int num_workers)
   m_write.store(0);
   m_write_local = 0;
   m_last_notify = 0;
+  m_known_done = 0;
   m_next_batch = 0;
   m_job_order = 0;
   m_current_batch = nullptr;
@@ -460,6 +462,19 @@ void RasterThreadPool::WakeSleepers()
 
 void RasterThreadPool::WaitForWorkers(u64 target)
 {
+  // Usually the workers are already past the target (e.g. when reusing an old batch slot or job
+  // ring entry), so don't pay for waking up sleeping workers in that case. The lowest lane
+  // position seen is cached, so that the lanes (written by the workers) are only read again
+  // once the target passes it.
+  if (target <= m_known_done || m_lanes.empty())
+    return;
+  u64 min_read = ~u64(0);
+  for (auto& lane : m_lanes)
+    min_read = std::min(min_read, lane->read.load(std::memory_order_acquire));
+  m_known_done = min_read;
+  if (target <= min_read)
+    return;
+
   WakeSleepers();
   for (auto& lane : m_lanes)
   {
