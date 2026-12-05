@@ -78,27 +78,6 @@ void Tev::SetRasColor(const BPMemory& bp, RasColorChan colorChan, u32 swaptable)
   }
 }
 
-void Tev::DrawColorRegular(const TevStageCombiner::ColorCombiner& cc, const InputRegType inputs[4])
-{
-  for (int i = BLU_C; i <= RED_C; i++)
-  {
-    const InputRegType& InputReg = inputs[i];
-
-    const u16 c = InputReg.c + (InputReg.c >> 7);
-
-    s32 temp = InputReg.a * (256 - c) + (InputReg.b * c);
-    temp <<= s_ScaleLShiftLUT[cc.scale];
-    temp += (cc.scale == TevScale::Divide2) ? 0 : (cc.op == TevOp::Sub) ? 127 : 128;
-    temp >>= 8;
-    temp = cc.op == TevOp::Sub ? -temp : temp;
-
-    s32 result = ((InputReg.d + s_BiasLUT[cc.bias]) << s_ScaleLShiftLUT[cc.scale]) + temp;
-    result = result >> s_ScaleRShiftLUT[cc.scale];
-
-    Reg[cc.dest][i] = result;
-  }
-}
-
 void Tev::DrawColorCompare(const TevStageCombiner::ColorCombiner& cc, const InputRegType inputs[4])
 {
   for (int i = BLU_C; i <= RED_C; i++)
@@ -136,23 +115,6 @@ void Tev::DrawColorCompare(const TevStageCombiner::ColorCombiner& cc, const Inpu
     else
       Reg[cc.dest][i] = inputs[i].d + ((a == b) ? inputs[i].c : 0);
   }
-}
-
-void Tev::DrawAlphaRegular(const TevStageCombiner::AlphaCombiner& ac, const InputRegType inputs[4])
-{
-  const InputRegType& InputReg = inputs[ALP_C];
-
-  const u16 c = InputReg.c + (InputReg.c >> 7);
-
-  s32 temp = InputReg.a * (256 - c) + (InputReg.b * c);
-  temp <<= s_ScaleLShiftLUT[ac.scale];
-  temp += (ac.scale == TevScale::Divide2) ? 0 : (ac.op == TevOp::Sub) ? 127 : 128;
-  temp = ac.op == TevOp::Sub ? (-temp >> 8) : (temp >> 8);
-
-  s32 result = ((InputReg.d + s_BiasLUT[ac.bias]) << s_ScaleLShiftLUT[ac.scale]) + temp;
-  result = result >> s_ScaleRShiftLUT[ac.scale];
-
-  Reg[ac.dest].a = result;
 }
 
 void Tev::DrawAlphaCompare(const TevStageCombiner::AlphaCombiner& ac, const InputRegType inputs[4])
@@ -428,36 +390,35 @@ void Tev::Draw()
                            IndirectTex[stageNum]);
   }
 
-  for (unsigned int stageNum = 0; stageNum <= bp.genMode.numtevstages; stageNum++)
+  const unsigned int num_tev_stages = bp.genMode.numtevstages;
+  const bool has_texgens = bp.genMode.numtexgens > 0;
+  for (unsigned int stageNum = 0; stageNum <= num_tev_stages; stageNum++)
   {
-    const int stageNum2 = stageNum >> 1;
-    const int stageOdd = stageNum & 1;
-    const TwoTevStageOrders& order = bp.tevorders[stageNum2];
+    const StageProgram& stage = m_stages[stageNum];
+    const TextureCoordinateType& uv = Uv[stage.texcoord];
 
-    // stage combiners
-    const TevStageCombiner::ColorCombiner& cc = bp.combiners[stageNum].colorC;
-    const TevStageCombiner::AlphaCombiner& ac = bp.combiners[stageNum].alphaC;
-
-    u32 texcoordSel = order.getTexCoord(stageOdd);
-    const u32 texmap = order.getTexMap(stageOdd);
-
-    // Quirk: when the tex coord is not less than the number of tex gens (i.e. the tex coord does
-    // not exist), then tex coord 0 is used (though sometimes glitchy effects happen on console).
-    if (texcoordSel >= bp.genMode.numtexgens)
-      texcoordSel = 0;
-
-    Indirect(bp, stageNum, Uv[texcoordSel].s, Uv[texcoordSel].t);
+    if (stage.indirect_trivial)
+    {
+      // Same result as Indirect() for an all-zero indirect stage configuration.
+      AlphaBump = 0;
+      TexCoord.s = uv.s;
+      TexCoord.t = uv.t;
+    }
+    else
+    {
+      Indirect(bp, stageNum, uv.s, uv.t);
+    }
 
     // sample texture
-    if (order.getEnable(stageOdd))
+    if (stage.tex_enable)
     {
       // RGBA
       u8 texel[4];
 
-      if (bp.genMode.numtexgens > 0)
+      if (has_texgens)
       {
         TextureSampler::Sample(state, TexCoord.s, TexCoord.t, TextureLod[stageNum],
-                               TextureLinear[stageNum], texmap, texel);
+                               TextureLinear[stageNum], stage.texmap, texel);
       }
       else
       {
@@ -471,70 +432,130 @@ void Tev::Draw()
       RawTexColor.b = texel[u32(ColorChannel::Blue)];
       RawTexColor.a = texel[u32(ColorChannel::Alpha)];
 
-      const auto& swap = bp.tevksel.GetSwapTable(ac.tswap);
-      TexColor.r = texel[u32(swap[ColorChannel::Red])];
-      TexColor.g = texel[u32(swap[ColorChannel::Green])];
-      TexColor.b = texel[u32(swap[ColorChannel::Blue])];
-      TexColor.a = texel[u32(swap[ColorChannel::Alpha])];
+      TexColor.r = texel[stage.tex_swap[0]];
+      TexColor.g = texel[stage.tex_swap[1]];
+      TexColor.b = texel[stage.tex_swap[2]];
+      TexColor.a = texel[stage.tex_swap[3]];
     }
 
     // set konst for this stage
-    const auto kc = bp.tevksel.GetKonstColor(stageNum);
-    const auto ka = bp.tevksel.GetKonstAlpha(stageNum);
-    StageKonst.r = m_KonstLUT[kc].r;
-    StageKonst.g = m_KonstLUT[kc].g;
-    StageKonst.b = m_KonstLUT[kc].b;
-    StageKonst.a = m_KonstLUT[ka].a;
+    StageKonst.r = stage.konst_color->r;
+    StageKonst.g = stage.konst_color->g;
+    StageKonst.b = stage.konst_color->b;
+    StageKonst.a = *stage.konst_alpha;
 
     // set color
-    SetRasColor(bp, order.getColorChan(stageOdd), ac.rswap);
+    switch (stage.ras_chan)
+    {
+    case RasColorChan::Color0:
+    case RasColorChan::Color1:
+    {
+      const u8* color = Color[stage.ras_chan == RasColorChan::Color0 ? 0 : 1];
+      RasColor.r = color[stage.ras_swap[0]];
+      RasColor.g = color[stage.ras_swap[1]];
+      RasColor.b = color[stage.ras_swap[2]];
+      RasColor.a = color[stage.ras_swap[3]];
+      break;
+    }
+    default:
+      SetRasColor(bp, stage.ras_chan, 0);
+      break;
+    }
 
     // combine inputs
     InputRegType inputs[4];
-    inputs[BLU_C].a = m_ColorInputLUT[cc.a].b;
-    inputs[BLU_C].b = m_ColorInputLUT[cc.b].b;
-    inputs[BLU_C].c = m_ColorInputLUT[cc.c].b;
-    inputs[BLU_C].d = m_ColorInputLUT[cc.d].b;
-    inputs[GRN_C].a = m_ColorInputLUT[cc.a].g;
-    inputs[GRN_C].b = m_ColorInputLUT[cc.b].g;
-    inputs[GRN_C].c = m_ColorInputLUT[cc.c].g;
-    inputs[GRN_C].d = m_ColorInputLUT[cc.d].g;
-    inputs[RED_C].a = m_ColorInputLUT[cc.a].r;
-    inputs[RED_C].b = m_ColorInputLUT[cc.b].r;
-    inputs[RED_C].c = m_ColorInputLUT[cc.c].r;
-    inputs[RED_C].d = m_ColorInputLUT[cc.d].r;
-    inputs[ALP_C].a = m_AlphaInputLUT[ac.a].a;
-    inputs[ALP_C].b = m_AlphaInputLUT[ac.b].a;
-    inputs[ALP_C].c = m_AlphaInputLUT[ac.c].a;
-    inputs[ALP_C].d = m_AlphaInputLUT[ac.d].a;
-
-    if (cc.bias != TevBias::Compare)
-      DrawColorRegular(cc, inputs);
-    else
-      DrawColorCompare(cc, inputs);
-
-    if (cc.clamp)
     {
-      Reg[cc.dest].r = Clamp255(Reg[cc.dest].r);
-      Reg[cc.dest].g = Clamp255(Reg[cc.dest].g);
-      Reg[cc.dest].b = Clamp255(Reg[cc.dest].b);
+      const TevColorRef& ca = *stage.color_in[0];
+      const TevColorRef& cb = *stage.color_in[1];
+      const TevColorRef& cc_ = *stage.color_in[2];
+      const TevColorRef& cd = *stage.color_in[3];
+      inputs[BLU_C].a = ca.b;
+      inputs[BLU_C].b = cb.b;
+      inputs[BLU_C].c = cc_.b;
+      inputs[BLU_C].d = cd.b;
+      inputs[GRN_C].a = ca.g;
+      inputs[GRN_C].b = cb.g;
+      inputs[GRN_C].c = cc_.g;
+      inputs[GRN_C].d = cd.g;
+      inputs[RED_C].a = ca.r;
+      inputs[RED_C].b = cb.r;
+      inputs[RED_C].c = cc_.r;
+      inputs[RED_C].d = cd.r;
+      inputs[ALP_C].a = *stage.alpha_in[0];
+      inputs[ALP_C].b = *stage.alpha_in[1];
+      inputs[ALP_C].c = *stage.alpha_in[2];
+      inputs[ALP_C].d = *stage.alpha_in[3];
+    }
+
+    const CombinerProgram& cp = stage.color;
+    if (!cp.compare)
+    {
+      TevColor& dest = Reg[cp.dest];
+      for (int i = BLU_C; i <= RED_C; i++)
+      {
+        const InputRegType& InputReg = inputs[i];
+
+        const u16 c = InputReg.c + (InputReg.c >> 7);
+
+        s32 temp = InputReg.a * (256 - c) + (InputReg.b * c);
+        temp <<= cp.lshift;
+        temp += cp.round;
+        temp >>= 8;
+        temp = cp.sub ? -temp : temp;
+
+        s32 result = ((InputReg.d + cp.bias) << cp.lshift) + temp;
+        result = result >> cp.rshift;
+
+        dest[i] = result;
+      }
     }
     else
     {
-      Reg[cc.dest].r = Clamp1024(Reg[cc.dest].r);
-      Reg[cc.dest].g = Clamp1024(Reg[cc.dest].g);
-      Reg[cc.dest].b = Clamp1024(Reg[cc.dest].b);
+      DrawColorCompare(bp.combiners[stageNum].colorC, inputs);
     }
 
-    if (ac.bias != TevBias::Compare)
-      DrawAlphaRegular(ac, inputs);
-    else
-      DrawAlphaCompare(ac, inputs);
+    {
+      TevColor& dest = Reg[cp.dest];
+      if (cp.clamp)
+      {
+        dest.r = Clamp255(dest.r);
+        dest.g = Clamp255(dest.g);
+        dest.b = Clamp255(dest.b);
+      }
+      else
+      {
+        dest.r = Clamp1024(dest.r);
+        dest.g = Clamp1024(dest.g);
+        dest.b = Clamp1024(dest.b);
+      }
+    }
 
-    if (ac.clamp)
-      Reg[ac.dest].a = Clamp255(Reg[ac.dest].a);
+    const CombinerProgram& ap = stage.alpha;
+    if (!ap.compare)
+    {
+      const InputRegType& InputReg = inputs[ALP_C];
+
+      const u16 c = InputReg.c + (InputReg.c >> 7);
+
+      s32 temp = InputReg.a * (256 - c) + (InputReg.b * c);
+      temp <<= ap.lshift;
+      temp += ap.round;
+      temp = ap.sub ? (-temp >> 8) : (temp >> 8);
+
+      s32 result = ((InputReg.d + ap.bias) << ap.lshift) + temp;
+      result = result >> ap.rshift;
+
+      Reg[ap.dest].a = result;
+    }
     else
-      Reg[ac.dest].a = Clamp1024(Reg[ac.dest].a);
+    {
+      DrawAlphaCompare(bp.combiners[stageNum].alphaC, inputs);
+    }
+
+    if (ap.clamp)
+      Reg[ap.dest].a = Clamp255(Reg[ap.dest].a);
+    else
+      Reg[ap.dest].a = Clamp1024(Reg[ap.dest].a);
   }
 
   // convert to 8 bits per component
@@ -714,5 +735,74 @@ void Tev::SetBatchState(const BatchState& state)
     KonstantColors[i].g = state.kcolors[i][1];
     KonstantColors[i].b = state.kcolors[i][2];
     KonstantColors[i].a = state.kcolors[i][3];
+  }
+  BuildStagePrograms();
+}
+
+void Tev::BuildStagePrograms()
+{
+  const BPMemory& bp = m_state->bp;
+
+  for (unsigned int stageNum = 0; stageNum <= bp.genMode.numtevstages; stageNum++)
+  {
+    StageProgram& stage = m_stages[stageNum];
+
+    const int stageNum2 = stageNum >> 1;
+    const int stageOdd = stageNum & 1;
+    const TwoTevStageOrders& order = bp.tevorders[stageNum2];
+    const TevStageCombiner::ColorCombiner& cc = bp.combiners[stageNum].colorC;
+    const TevStageCombiner::AlphaCombiner& ac = bp.combiners[stageNum].alphaC;
+
+    u32 texcoordSel = order.getTexCoord(stageOdd);
+    // Quirk: when the tex coord is not less than the number of tex gens (i.e. the tex coord does
+    // not exist), then tex coord 0 is used (though sometimes glitchy effects happen on console).
+    if (texcoordSel >= bp.genMode.numtexgens)
+      texcoordSel = 0;
+    stage.texcoord = static_cast<u8>(texcoordSel);
+    stage.texmap = static_cast<u8>(order.getTexMap(stageOdd));
+    stage.tex_enable = order.getEnable(stageOdd);
+
+    // lb_utclod (bit 19) only affects LOD calculation, not Indirect().
+    stage.indirect_trivial = (bp.tevind[stageNum].hex & ~(1u << 19)) == 0;
+
+    const auto& tex_swap = bp.tevksel.GetSwapTable(ac.tswap);
+    stage.tex_swap = {u8(tex_swap[ColorChannel::Red]), u8(tex_swap[ColorChannel::Green]),
+                      u8(tex_swap[ColorChannel::Blue]), u8(tex_swap[ColorChannel::Alpha])};
+    const auto& ras_swap = bp.tevksel.GetSwapTable(ac.rswap);
+    stage.ras_swap = {u8(ras_swap[ColorChannel::Red]), u8(ras_swap[ColorChannel::Green]),
+                      u8(ras_swap[ColorChannel::Blue]), u8(ras_swap[ColorChannel::Alpha])};
+    stage.ras_chan = order.getColorChan(stageOdd);
+
+    stage.konst_color = &m_KonstLUT[bp.tevksel.GetKonstColor(stageNum)];
+    stage.konst_alpha = &m_KonstLUT[bp.tevksel.GetKonstAlpha(stageNum)].a;
+
+    stage.color_in = {&m_ColorInputLUT[cc.a], &m_ColorInputLUT[cc.b], &m_ColorInputLUT[cc.c],
+                      &m_ColorInputLUT[cc.d]};
+    stage.alpha_in = {&m_AlphaInputLUT[ac.a].a, &m_AlphaInputLUT[ac.b].a,
+                      &m_AlphaInputLUT[ac.c].a, &m_AlphaInputLUT[ac.d].a};
+
+    stage.color.compare = cc.bias == TevBias::Compare;
+    stage.color.sub = cc.op == TevOp::Sub;
+    stage.color.clamp = cc.clamp;
+    stage.color.dest = cc.dest;
+    if (!stage.color.compare)
+    {
+      stage.color.lshift = s_ScaleLShiftLUT[cc.scale];
+      stage.color.rshift = s_ScaleRShiftLUT[cc.scale];
+      stage.color.bias = s_BiasLUT[cc.bias];
+      stage.color.round = (cc.scale == TevScale::Divide2) ? 0 : (cc.op == TevOp::Sub) ? 127 : 128;
+    }
+
+    stage.alpha.compare = ac.bias == TevBias::Compare;
+    stage.alpha.sub = ac.op == TevOp::Sub;
+    stage.alpha.clamp = ac.clamp;
+    stage.alpha.dest = ac.dest;
+    if (!stage.alpha.compare)
+    {
+      stage.alpha.lshift = s_ScaleLShiftLUT[ac.scale];
+      stage.alpha.rshift = s_ScaleRShiftLUT[ac.scale];
+      stage.alpha.bias = s_BiasLUT[ac.bias];
+      stage.alpha.round = (ac.scale == TevScale::Divide2) ? 0 : (ac.op == TevOp::Sub) ? 127 : 128;
+    }
   }
 }

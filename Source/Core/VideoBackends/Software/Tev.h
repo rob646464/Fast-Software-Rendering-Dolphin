@@ -209,14 +209,45 @@ class Tev
 
   void SetRasColor(const BPMemory& bp, RasColorChan colorChan, u32 swaptable);
 
-  void DrawColorRegular(const TevStageCombiner::ColorCombiner& cc, const InputRegType inputs[4]);
   void DrawColorCompare(const TevStageCombiner::ColorCombiner& cc, const InputRegType inputs[4]);
-  void DrawAlphaRegular(const TevStageCombiner::AlphaCombiner& ac, const InputRegType inputs[4]);
   void DrawAlphaCompare(const TevStageCombiner::AlphaCombiner& ac, const InputRegType inputs[4]);
 
   void Indirect(const BPMemory& bp, unsigned int stageNum, s32 s, s32 t);
 
   const BatchState* m_state = nullptr;
+
+  // Per-stage values derived from the batch state, so that the per-pixel loop doesn't need to
+  // decode BP registers. Rebuilt by SetBatchState.
+  struct CombinerProgram
+  {
+    bool compare;
+    bool sub;
+    bool clamp;
+    u8 lshift;
+    u8 rshift;
+    s16 bias;
+    s32 round;
+    TevOutput dest;
+  };
+  struct StageProgram
+  {
+    u8 texcoord;
+    u8 texmap;
+    bool tex_enable;
+    bool indirect_trivial;
+    std::array<u8, 4> tex_swap;
+    std::array<u8, 4> ras_swap;
+    RasColorChan ras_chan;
+    const TevKonstRef* konst_color;
+    const s16* konst_alpha;
+    std::array<const TevColorRef*, 4> color_in;
+    std::array<const s16*, 4> alpha_in;
+    CombinerProgram color;
+    CombinerProgram alpha;
+  };
+  std::array<StageProgram, 16> m_stages{};
+
+  void BuildStagePrograms();
 
 public:
   s32 Position[3]{};
