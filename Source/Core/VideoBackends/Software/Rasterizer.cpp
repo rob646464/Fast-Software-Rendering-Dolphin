@@ -106,12 +106,13 @@ struct Slope
   float xOff = 0.0f;
   float yOff = 0.0f;
 
-  float GetValue(s32 x, s32 y) const
-  {
-    float dx = xOff + (float)(x - x0);
-    float dy = yOff + (float)(y - y0);
-    return f0 + (dfdx * dx) + (dfdy * dy);
-  }
+  float GetDX(s32 x) const { return xOff + (float)(x - x0); }
+  float GetDY(s32 y) const { return yOff + (float)(y - y0); }
+
+  // dx and dy from GetDX/GetDY of any slope created from the same SlopeContext
+  float GetValueAt(float dx, float dy) const { return f0 + (dfdx * dx) + (dfdy * dy); }
+
+  float GetValue(s32 x, s32 y) const { return GetValueAt(GetDX(x), GetDY(y)); }
 };
 
 // Everything needed to rasterize one triangle against one scissor rectangle.
@@ -190,11 +191,39 @@ static Slope ZSlope;
 
 static std::vector<BPFunctions::ScissorRect> scissors;
 
-// Rows are grouped into bands of 2^BAND_SHIFT rows; band i is owned by worker (i % num_workers).
-// Bands must contain an even number of rows, since pixels are processed in 2x2 blocks.
-static constexpr int BAND_SHIFT = 3;
-static_assert(BAND_SHIFT >= 1);
+// Rows are grouped into bands of 2^s_band_shift rows; band i is owned by lane (i % num_lanes).
+// Bands must contain an even number of rows, since pixels are processed in 2x2 blocks. Set when
+// the workers are started, so that every worker gets enough bands for the load to be balanced.
+static int s_band_shift = 3;
 
+static int ChooseBandShift(int num_lanes)
+{
+  // Prefer taller bands (better locality and less skipping), as long as every lane gets at
+  // least 4 of them.
+  for (int shift = 3; shift > 1; shift--)
+  {
+    if (((EFB_HEIGHT >> shift) / std::max(num_lanes, 1)) >= 4)
+      return shift;
+  }
+  return 1;
+}
+
+// Returns the first row >= y in a band owned by the given worker.
+static inline s32 NextOwnedRow(s32 y, int band_index, int num_bands)
+{
+  if (num_bands <= 1)
+    return y;
+  const s32 band = y >> s_band_shift;
+  const int owner = band % num_bands;
+  if (owner == band_index)
+    return y;
+  const s32 next_band = band + ((band_index - owner + num_bands) % num_bands);
+  return next_band << s_band_shift;
+}
+
+// More lanes balance the load better, but every lane looks at every job.
+static constexpr int LANES_PER_WORKER = 8;
+static constexpr int MAX_LANES = 96;
 static constexpr u64 JOB_RING_SIZE = 8192;
 static constexpr u64 BATCH_RING_SIZE = 256;
 
@@ -232,20 +261,27 @@ public:
   bool HasUnmergedWork() const { return m_unmerged.load(std::memory_order_acquire); }
 
 private:
-  struct alignas(64) Worker
+  // The EFB rows are divided between lanes (more lanes than threads). Each lane processes every
+  // job in order, but only touches its own rows, and any thread can pick up a lane that has work
+  // left. This balances the load between threads while keeping the results identical to
+  // rasterizing everything on one thread.
+  struct alignas(64) Lane
   {
-    std::thread thread;
-    std::atomic<u64> read{0};
+    std::atomic<u64> read{0};  // jobs before this are done
+    std::atomic<bool> busy{false};
   };
 
   void WorkerMain(int worker_index);
+  void ProcessLane(int lane_index, u64 write);
   void WaitForWorkers(u64 target);
   void MergeCarryState();
   void WakeSleepers();
   RasterContext& MainContext() { return *m_contexts[0]; }
 
-  std::vector<std::unique_ptr<RasterContext>> m_contexts;  // [0] is the GPU thread's
-  std::vector<std::unique_ptr<Worker>> m_workers;
+  std::vector<std::unique_ptr<RasterContext>> m_contexts;  // [0] is the GPU thread's, then lanes
+  std::vector<std::unique_ptr<Lane>> m_lanes;
+  std::vector<std::thread> m_threads;
+  int m_num_workers = 0;
   std::unique_ptr<TriangleJob[]> m_jobs;
   std::unique_ptr<BatchState[]> m_batches;
   std::unique_ptr<u64[]> m_batch_job_end;  // m_write after the last job of each batch slot
@@ -271,6 +307,20 @@ RasterThreadPool s_pool;
 
 static void RasterizeTriangle(RasterContext& ctx, int band_index, int num_bands);
 static void RunJob(RasterContext& ctx, int band_index, int num_bands);
+
+// Whether any part of a job is done by the given lane.
+static bool JobTouchesLane(const TriangleJob& job, int band_index, int num_bands)
+{
+  switch (job.type)
+  {
+  case TriangleJob::Type::Triangle:
+    return NextOwnedRow(job.miny & ~(BLOCK_SIZE - 1), band_index, num_bands) < job.maxy;
+  case TriangleJob::Type::Clear:
+    return NextOwnedRow(job.miny, band_index, num_bands) <= job.maxy;
+  default:
+    return true;
+  }
+}
 static void MergeThreadCounters(RasterContext& ctx);
 static bool BatchReadsCarriedState(const BPMemory& bp);
 
@@ -278,11 +328,13 @@ void RasterThreadPool::Start(int num_workers)
 {
   Stop();
 
+  const int num_lanes = std::min(num_workers * LANES_PER_WORKER, MAX_LANES);
+
   m_jobs = std::make_unique<TriangleJob[]>(JOB_RING_SIZE);
   m_batches = std::make_unique<BatchState[]>(BATCH_RING_SIZE);
   m_batch_job_end = std::make_unique<u64[]>(BATCH_RING_SIZE);
   m_contexts.clear();
-  for (int i = 0; i < num_workers + 1; i++)
+  for (int i = 0; i < num_lanes + 1; i++)
     m_contexts.push_back(std::make_unique<RasterContext>());
 
   m_quit.store(false);
@@ -294,10 +346,13 @@ void RasterThreadPool::Start(int num_workers)
   m_current_batch = nullptr;
   m_direct = true;
 
+  s_band_shift = ChooseBandShift(num_lanes);
+  m_lanes.clear();
+  for (int i = 0; i < num_lanes; i++)
+    m_lanes.push_back(std::make_unique<Lane>());
+  m_num_workers = num_workers;
   for (int i = 0; i < num_workers; i++)
-    m_workers.push_back(std::make_unique<Worker>());
-  for (int i = 0; i < num_workers; i++)
-    m_workers[i]->thread = std::thread(&RasterThreadPool::WorkerMain, this, i);
+    m_threads.emplace_back(&RasterThreadPool::WorkerMain, this, i);
 }
 
 void RasterThreadPool::Stop()
@@ -305,23 +360,24 @@ void RasterThreadPool::Stop()
   if (!m_contexts.empty())
     Sync();
 
-  if (!m_workers.empty())
+  if (!m_threads.empty())
   {
     // Change m_write so that sleeping workers wake up; they check m_quit before looking at jobs.
     m_quit.store(true, std::memory_order_seq_cst);
     m_write.fetch_add(1, std::memory_order_seq_cst);
     m_write.notify_all();
-    for (auto& worker : m_workers)
-      worker->thread.join();
-    m_workers.clear();
+    for (auto& thread : m_threads)
+      thread.join();
+    m_threads.clear();
   }
+  m_lanes.clear();
 }
 
 BatchState& RasterThreadPool::AllocateBatch()
 {
   const u64 slot = m_next_batch % BATCH_RING_SIZE;
   // Wait until the workers are done with the batch that used this slot before.
-  if (!m_workers.empty())
+  if (!m_lanes.empty())
     WaitForWorkers(m_batch_job_end[slot]);
   m_current_batch = &m_batches[slot];
   m_current_batch_id = m_next_batch++;
@@ -330,7 +386,7 @@ BatchState& RasterThreadPool::AllocateBatch()
 
 void RasterThreadPool::SubmitBatch()
 {
-  if (m_workers.empty())
+  if (m_lanes.empty())
   {
     m_direct = true;
   }
@@ -405,20 +461,20 @@ void RasterThreadPool::WakeSleepers()
 void RasterThreadPool::WaitForWorkers(u64 target)
 {
   WakeSleepers();
-  for (auto& worker : m_workers)
+  for (auto& lane : m_lanes)
   {
-    for (int spin = 0; worker->read.load(std::memory_order_acquire) < target; spin++)
+    for (int spin = 0; lane->read.load(std::memory_order_acquire) < target; spin++)
     {
       if (spin < 2048)
       {
         SpinPause();
         continue;
       }
-      // Sleep until the worker reaches the target.
+      // Sleep until the lane reaches the target.
       m_wait_target.store(target, std::memory_order_seq_cst);
-      const u64 read = worker->read.load(std::memory_order_seq_cst);
+      const u64 read = lane->read.load(std::memory_order_seq_cst);
       if (read < target)
-        worker->read.wait(read, std::memory_order_acquire);
+        lane->read.wait(read, std::memory_order_acquire);
     }
   }
   m_wait_target.store(~u64(0), std::memory_order_relaxed);
@@ -427,9 +483,9 @@ void RasterThreadPool::WaitForWorkers(u64 target)
 void RasterThreadPool::WaitForIdle()
 {
   const u64 target = m_write.load(std::memory_order_acquire);
-  for (auto& worker : m_workers)
+  for (auto& lane : m_lanes)
   {
-    for (int spin = 0; worker->read.load(std::memory_order_acquire) < target; spin++)
+    for (int spin = 0; lane->read.load(std::memory_order_acquire) < target; spin++)
     {
       if (spin < 2048)
         SpinPause();
@@ -441,7 +497,7 @@ void RasterThreadPool::WaitForIdle()
 
 void RasterThreadPool::Sync()
 {
-  if (!m_workers.empty())
+  if (!m_lanes.empty())
     WaitForWorkers(m_write_local);
 
   if (m_unmerged.load(std::memory_order_acquire))
@@ -486,59 +542,79 @@ void RasterThreadPool::WorkerMain(int worker_index)
 {
   Common::SetCurrentThreadName(fmt::format("SW Rasterizer {}", worker_index).c_str());
 
-  Worker& worker = *m_workers[worker_index];
-  RasterContext& ctx = *m_contexts[worker_index + 1];
-  const int num_bands = static_cast<int>(m_workers.size());
+  const int num_lanes = static_cast<int>(m_lanes.size());
+  // Start looking at different lanes, so that workers tend to keep the same lanes.
+  const int first_lane = worker_index * num_lanes / m_num_workers;
 
-  u64 read = 0;
-  while (true)
+  int spin = 0;
+  while (!m_quit.load(std::memory_order_acquire))
   {
-    u64 write = m_write.load(std::memory_order_acquire);
-    if (read == write)
+    const u64 write = m_write.load(std::memory_order_acquire);
+
+    bool did_work = false;
+    for (int i = 0; i < num_lanes; i++)
     {
-      // Nothing to do. Spin for a while, since more work usually follows quickly, then sleep.
-      for (int spin = 0; read == write; spin++)
+      const int lane_index = (first_lane + i) % num_lanes;
+      Lane& lane = *m_lanes[lane_index];
+      if (lane.read.load(std::memory_order_relaxed) >= write ||
+          lane.busy.load(std::memory_order_relaxed) ||
+          lane.busy.exchange(true, std::memory_order_acquire))
       {
-        if (m_quit.load(std::memory_order_acquire))
-          return;
-        if (spin < 8192)
-        {
-          SpinPause();
-        }
-        else
-        {
-          m_sleepers.fetch_add(1, std::memory_order_seq_cst);
-          if (m_write.load(std::memory_order_seq_cst) == read &&
-              !m_quit.load(std::memory_order_seq_cst))
-          {
-            m_write.wait(read, std::memory_order_acquire);
-          }
-          m_sleepers.fetch_sub(1, std::memory_order_seq_cst);
-          spin = 0;
-        }
-        write = m_write.load(std::memory_order_acquire);
+        continue;
       }
+      ProcessLane(lane_index, write);
+      lane.busy.store(false, std::memory_order_release);
+      did_work = true;
     }
 
-    if (m_quit.load(std::memory_order_acquire))
-      return;
-
-    for (; read < write; read++)
+    if (did_work)
     {
-      const TriangleJob& job = m_jobs[read % JOB_RING_SIZE];
+      spin = 0;
+      continue;
+    }
+
+    // Nothing to do (or all lanes with work left are being handled by other workers). Spin for a
+    // while, since more work usually follows quickly, then sleep until more jobs are queued.
+    if (spin++ < 8192)
+    {
+      SpinPause();
+      continue;
+    }
+    m_sleepers.fetch_add(1, std::memory_order_seq_cst);
+    if (m_write.load(std::memory_order_seq_cst) == write && !m_quit.load(std::memory_order_seq_cst))
+      m_write.wait(write, std::memory_order_acquire);
+    m_sleepers.fetch_sub(1, std::memory_order_seq_cst);
+    spin = 0;
+  }
+}
+
+void RasterThreadPool::ProcessLane(int lane_index, u64 write)
+{
+  Lane& lane = *m_lanes[lane_index];
+  RasterContext& ctx = *m_contexts[lane_index + 1];
+  const int num_lanes = static_cast<int>(m_lanes.size());
+
+  u64 read = lane.read.load(std::memory_order_relaxed);
+  for (; read < write; read++)
+  {
+    const TriangleJob& job = m_jobs[read % JOB_RING_SIZE];
+    if (JobTouchesLane(job, lane_index, num_lanes))
+    {
       if (ctx.batch_id != job.batch_id)
       {
         ctx.tev.SetBatchState(*job.state);
         ctx.batch_id = job.batch_id;
       }
       ctx.job = &job;
-      RunJob(ctx, worker_index, num_bands);
-
-      worker.read.store(read + 1, std::memory_order_seq_cst);
-      if (read + 1 >= m_wait_target.load(std::memory_order_seq_cst))
-        worker.read.notify_all();
+      RunJob(ctx, lane_index, num_lanes);
     }
+    lane.read.store(read + 1, std::memory_order_release);
   }
+
+  // Wake up the GPU thread if it's waiting for this lane.
+  std::atomic_thread_fence(std::memory_order_seq_cst);
+  if (read >= m_wait_target.load(std::memory_order_seq_cst))
+    lane.read.notify_all();
 }
 
 void Init()
@@ -547,10 +623,11 @@ void Init()
   // needs to be set to an (untested) default value.
   ZSlope = Slope();
 
-  // The GPU thread sets up triangles; the remaining threads rasterize them.
+  // The GPU thread sets up triangles, and the worker threads rasterize them. The GPU thread spends
+  // much of its time waiting for the workers, so use one worker per hardware thread.
   int num_threads = Config::Get(Config::GFX_SW_RASTERIZER_THREADS);
   if (num_threads <= 0)
-    num_threads = std::max(1, static_cast<int>(std::thread::hardware_concurrency()) - 1);
+    num_threads = std::max(1, static_cast<int>(std::thread::hardware_concurrency()));
   num_threads = std::clamp(num_threads, 1, 64);
   s_pool.Start(num_threads == 1 ? 0 : num_threads);
 }
@@ -714,10 +791,9 @@ static void RunClear(const TriangleJob& job, int band_index, int num_bands)
   const BPMemory& bp = job.state->bp;
   u32 clear_color = job.clear_color;
 
-  for (s32 y = job.miny; y <= job.maxy; y++)
+  for (s32 y = NextOwnedRow(job.miny, band_index, num_bands); y <= job.maxy;
+       y = NextOwnedRow(y + 1, band_index, num_bands))
   {
-    if (num_bands > 1 && ((y >> BAND_SHIFT) % num_bands) != band_index)
-      continue;
     for (s32 x = job.minx; x <= job.maxx; x++)
     {
       EfbInterface::SetColor(bp, static_cast<u16>(x), static_cast<u16>(y),
@@ -850,11 +926,14 @@ static void Draw(RasterContext& ctx, s32 x, s32 y, s32 xi, s32 yi)
   tev.Position[2] = z;
 
   //  colors
+  // (All slopes except ZSlope are created from the same context as WSlope)
+  const float dx = job.WSlope.GetDX(x);
+  const float dy = job.WSlope.GetDY(y);
   for (unsigned int i = 0; i < bp.genMode.numcolchans; i++)
   {
     for (int comp = 0; comp < 4; comp++)
     {
-      const float color = job.ColorSlopes[i][comp].GetValue(x, y);
+      const float color = job.ColorSlopes[i][comp].GetValueAt(dx, dy);
       tev.Color[i][comp] = (u8)std::clamp<float>(color, 0.0f, 255.0f);
     }
   }
@@ -941,6 +1020,7 @@ static void BuildBlock(RasterContext& ctx, s32 blockX, s32 blockY)
 
   ctx.last_block_key = GetOrderKey(job.order, blockX, blockY);
   const BPMemory& bp = job.state->bp;
+  const unsigned int num_texgens = bp.genMode.numtexgens;
 
   for (s32 yi = 0; yi < BLOCK_SIZE; yi++)
   {
@@ -951,19 +1031,23 @@ static void BuildBlock(RasterContext& ctx, s32 blockX, s32 blockY)
       s32 x = xi + blockX;
       s32 y = yi + blockY;
 
-      float invW = 1.0f / job.WSlope.GetValue(x, y);
+      // (All slopes except ZSlope are created from the same context as WSlope)
+      const float dx = job.WSlope.GetDX(x);
+      const float dy = job.WSlope.GetDY(y);
+
+      float invW = 1.0f / job.WSlope.GetValueAt(dx, dy);
       pixel.InvW = invW;
 
       // tex coords
-      for (unsigned int i = 0; i < bp.genMode.numtexgens; i++)
+      for (unsigned int i = 0; i < num_texgens; i++)
       {
         float projection = invW;
-        float q = job.TexSlopes[i][2].GetValue(x, y) * invW;
+        float q = job.TexSlopes[i][2].GetValueAt(dx, dy) * invW;
         if (q != 0.0f)
           projection = invW / q;
 
-        pixel.Uv[i][0] = job.TexSlopes[i][0].GetValue(x, y) * projection;
-        pixel.Uv[i][1] = job.TexSlopes[i][1].GetValue(x, y) * projection;
+        pixel.Uv[i][0] = job.TexSlopes[i][0].GetValueAt(dx, dy) * projection;
+        pixel.Uv[i][1] = job.TexSlopes[i][1].GetValueAt(dx, dy) * projection;
       }
     }
   }
@@ -1140,15 +1224,10 @@ static void RasterizeTriangle(RasterContext& context, int thread_index, int num_
   s32 block_miny = miny & ~(BLOCK_SIZE - 1);
 
   // Loop through blocks
-  for (s32 y = block_miny & ~(BLOCK_SIZE - 1); y < maxy; y += BLOCK_SIZE)
+  // (skipping rows that belong to other threads)
+  for (s32 y = NextOwnedRow(block_miny, thread_index, num_threads); y < maxy;
+       y = NextOwnedRow(y + BLOCK_SIZE, thread_index, num_threads))
   {
-    // Skip rows that belong to other threads.
-    if (num_threads > 1 && ((y >> BAND_SHIFT) % num_threads) != thread_index)
-    {
-      // Jump to the last block row of this band; the loop increment moves to the next band.
-      y = (((y >> BAND_SHIFT) + 1) << BAND_SHIFT) - BLOCK_SIZE;
-      continue;
-    }
 
     for (s32 x = block_minx; x < maxx; x += BLOCK_SIZE)
     {

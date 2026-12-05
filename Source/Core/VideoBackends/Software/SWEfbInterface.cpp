@@ -671,7 +671,7 @@ void EncodeXFB(u8* xfb_in_ram, u32 memory_stride, const MathUtil::Rectangle<int>
 
     for (int y = source_rect.top; y < source_rect.bottom; y++)
     {
-      if (count > 1 && (((y - source_rect.top) >> 3) % count) != index)
+      if (count > 1 && (((y - source_rect.top) >> 1) % count) != index)
         continue;
       yuv422_packed* src_ptr = &source[(y - source_rect.top) * memory_stride];
 
