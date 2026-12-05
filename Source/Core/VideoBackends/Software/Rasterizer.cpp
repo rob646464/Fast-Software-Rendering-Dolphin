@@ -232,6 +232,8 @@ static inline s32 NextOwnedRow(s32 y, int band_index, int num_bands)
 // More lanes balance the load better, but every lane looks at every job.
 static constexpr int LANES_PER_WORKER = 8;
 static constexpr int MAX_LANES = 96;
+// Unclaimed lanes with work above which a worker wakes up all sleeping workers.
+static constexpr int WAKE_ALL_LANES = 4;
 static constexpr u64 JOB_RING_SIZE = 8192;
 static constexpr u64 BATCH_RING_SIZE = 256;
 
@@ -283,6 +285,7 @@ private:
 
   void WorkerMain(int worker_index);
   void ProcessLane(int lane_index, u64 write);
+  void WakeAnotherIfNeeded(u64 write, int claimed_lane);
   void WaitForWorkers(u64 target);
   void MergeCarryState();
   void WakeSleepers();
@@ -484,8 +487,10 @@ void RasterThreadPool::PublishJob()
 void RasterThreadPool::WakeSleepers()
 {
   m_last_notify = m_write_local;
+  // Wake up a single worker: waking up all of them costs a system call per thread on the GPU
+  // thread. Woken workers wake up more workers if there's enough work (see WakeAnotherIfNeeded).
   if (m_sleepers.load(std::memory_order_seq_cst) != 0)
-    m_write.notify_all();
+    m_write.notify_one();
 }
 
 void RasterThreadPool::WaitForWorkers(u64 target)
@@ -605,6 +610,7 @@ void RasterThreadPool::WorkerMain(int worker_index)
       {
         continue;
       }
+      WakeAnotherIfNeeded(write, lane_index);
       ProcessLane(lane_index, write);
       lane.busy.store(false, std::memory_order_release);
       did_work = true;
@@ -629,6 +635,30 @@ void RasterThreadPool::WorkerMain(int worker_index)
     m_sleepers.fetch_sub(1, std::memory_order_seq_cst);
     spin = 0;
   }
+}
+
+// Called by a worker that just claimed a lane: if there are sleeping workers and other lanes have
+// work that nobody has claimed, wake up one more worker, or all of them if there's a lot of work.
+// This way the workers wake each other up as needed, instead of the GPU thread doing it.
+void RasterThreadPool::WakeAnotherIfNeeded(u64 write, int claimed_lane)
+{
+  if (m_sleepers.load(std::memory_order_relaxed) == 0)
+    return;
+  const int num_lanes = static_cast<int>(m_lanes.size());
+  int unclaimed = 0;
+  for (int i = 1; i < num_lanes && unclaimed < WAKE_ALL_LANES; i++)
+  {
+    const Lane& lane = *m_lanes[(claimed_lane + i) % num_lanes];
+    if (lane.read.load(std::memory_order_relaxed) < write &&
+        !lane.busy.load(std::memory_order_relaxed))
+    {
+      unclaimed++;
+    }
+  }
+  if (unclaimed >= WAKE_ALL_LANES)
+    m_write.notify_all();
+  else if (unclaimed > 0)
+    m_write.notify_one();
 }
 
 void RasterThreadPool::ProcessLane(int lane_index, u64 write)
