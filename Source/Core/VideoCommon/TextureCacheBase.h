@@ -481,6 +481,9 @@ private:
 
   // Returns a staging texture of the maximum EFB copy size.
   std::unique_ptr<AbstractStagingTexture> GetEFBCopyStagingTexture();
+  // Creates a new staging texture for GetEFBCopyStagingTexture.
+  virtual std::unique_ptr<AbstractStagingTexture>
+  CreateEFBCopyStagingTexture(const TextureConfig& config);
 
   // Returns an EFB copy staging texture to the pool, so it can be re-used.
   void ReleaseEFBCopyStagingTexture(std::unique_ptr<AbstractStagingTexture> tex);

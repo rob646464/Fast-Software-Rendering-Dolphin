@@ -207,6 +207,18 @@ void VideoConfig::Refresh()
 
 void VideoConfig::VerifyValidity()
 {
+  if (g_backend_info.bRendersInSoftware)
+  {
+    // The software renderer always draws at native resolution without host shaders, so these
+    // would only cost time and GPU memory.
+    iEFBScale = 1;
+    bSSAA = false;
+    iShaderCompilationMode = ShaderCompilationMode::Synchronous;
+    bWaitForShadersBeforeStarting = false;
+    bEnableGPUTextureDecoding = false;
+    bBackendMultithreading = false;
+  }
+
   // TODO: Check iMaxAnisotropy value
   if (iAdapter < 0 || iAdapter > ((int)g_backend_info.Adapters.size() - 1))
     iAdapter = 0;

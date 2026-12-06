@@ -187,7 +187,7 @@ void SetScissorAndViewport(FramebufferManager* frame_buffer_manager, ScissorPos 
 
   auto target_rc = frame_buffer_manager->ConvertEFBRectangle(native_rc.rect);
   auto converted_rc = g_gfx->ConvertFramebufferRectangle(target_rc, g_gfx->GetCurrentFramebuffer());
-  g_gfx->SetScissorRect(converted_rc);
+  g_gfx->SetEmulatedScissorRect(converted_rc);
 
   float raw_x = (viewport.xOrig - native_rc.x_off) - viewport.wd;
   float raw_y = (viewport.yOrig - native_rc.y_off) + viewport.ht;

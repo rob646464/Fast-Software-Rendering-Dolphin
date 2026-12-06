@@ -2473,12 +2473,18 @@ std::unique_ptr<AbstractStagingTexture> TextureCacheBase::GetEFBCopyStagingTextu
     return ptr;
   }
 
-  std::unique_ptr<AbstractStagingTexture> tex = g_gfx->CreateStagingTexture(
-      StagingTextureType::Readback, m_efb_encoding_texture->GetConfig());
+  std::unique_ptr<AbstractStagingTexture> tex =
+      CreateEFBCopyStagingTexture(m_efb_encoding_texture->GetConfig());
   if (!tex)
     WARN_LOG_FMT(VIDEO, "Failed to create EFB copy staging texture");
 
   return tex;
+}
+
+std::unique_ptr<AbstractStagingTexture>
+TextureCacheBase::CreateEFBCopyStagingTexture(const TextureConfig& config)
+{
+  return g_gfx->CreateStagingTexture(StagingTextureType::Readback, config);
 }
 
 void TextureCacheBase::ReleaseEFBCopyStagingTexture(std::unique_ptr<AbstractStagingTexture> tex)

@@ -23,8 +23,8 @@ public:
 
   static constexpr const char* CONFIG_NAME = "OGL";
 
-private:
-  bool InitializeGLExtensions(GLContext* context);
-  bool FillBackendInfo(GLContext* context);
+  // Also used by the software renderer, which presents through OpenGL.
+  static bool InitializeGLExtensions(GLContext* context);
+  static bool FillBackendInfo(GLContext* context);
 };
 }  // namespace OGL

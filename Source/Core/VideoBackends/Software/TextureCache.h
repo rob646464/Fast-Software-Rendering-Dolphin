@@ -10,6 +10,12 @@ namespace SW
 class TextureCache : public TextureCacheBase
 {
 protected:
+  // TextureEncoder writes EFB copies to CPU memory directly.
+  std::unique_ptr<AbstractStagingTexture>
+  CreateEFBCopyStagingTexture(const TextureConfig& config) override
+  {
+    return std::make_unique<SWStagingTexture>(StagingTextureType::Readback, config);
+  }
   void CopyEFB(AbstractStagingTexture* dst, FramebufferManager*, const EFBCopyParams& params,
                u32 native_width, u32 bytes_per_row, u32 num_blocks_y, u32 memory_stride,
                const MathUtil::Rectangle<int>& src_rect, bool scale_by_half, bool linear_filter,

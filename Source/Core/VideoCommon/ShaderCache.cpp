@@ -58,6 +58,11 @@ void ShaderCache::InitializeShaderCache()
 {
   m_async_shader_compiler->ResizeWorkerThreads(g_ActiveConfig.GetShaderPrecompilerThreads());
 
+  // The software renderer draws games without host shaders, so only the shared utility
+  // pipelines (compiled in Initialize) are needed.
+  if (g_backend_info.bRendersInSoftware)
+    return;
+
   // Load shader and UID caches.
   if (g_ActiveConfig.bShaderCache && m_api_type != APIType::Nothing)
   {
@@ -86,6 +91,9 @@ void ShaderCache::Reload()
 
   if (!CompileSharedPipelines())
     PanicAlertFmt("Failed to compile shared pipelines after reload.");
+
+  if (g_backend_info.bRendersInSoftware)
+    return;
 
   if (g_ActiveConfig.bShaderCache)
     LoadCaches();

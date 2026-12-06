@@ -12,9 +12,11 @@
 #include "VideoBackends/Software/NativeVertexFormat.h"
 #include "VideoBackends/Software/SetupUnit.h"
 
-#include "VideoCommon/VertexManagerBase.h"
+#include "VideoBackends/OGL/OGLVertexManager.h"
 
-class SWVertexLoader final : public VertexManagerBase
+// Game vertices are transformed on the CPU from CPU memory. The OpenGL buffers of the base class are
+// only used for utility draws (presenting, post-processing, on-screen display).
+class SWVertexLoader final : public OGL::VertexManager
 {
 public:
   SWVertexLoader();
@@ -23,7 +25,17 @@ public:
   DataReader PrepareForAdditionalData(OpcodeDecoder::Primitive primitive, u32 count, u32 stride,
                                       bool cullall) override;
 
+  void UploadUtilityVertices(const void* vertices, u32 vertex_stride, u32 num_vertices,
+                             const u16* indices, u32 num_indices, u32* out_base_vertex,
+                             u32* out_base_index) override;
+
 protected:
+  void ResetBuffer(u32 vertex_stride) override;
+  void CommitBuffer(u32 num_vertices, u32 vertex_stride, u32 num_indices, u32* out_base_vertex,
+                    u32* out_base_index) override;
+  void BindCommittedBuffer(u32 vertex_stride) override;
+  void UploadUniforms() override {}
+
   void DrawCurrentBatch(u32 base_index, u32 num_indices, u32 base_vertex) override;
   // The rasterizer samples textures from emulated memory (see TextureSampler).
   bool SamplesCachedTextures() const override { return false; }
@@ -52,4 +64,7 @@ protected:
   static constexpr u32 PARALLEL_MIN_INDICES = 96;
   static constexpr u32 VERTICES_PER_CHUNK = 32;
   std::vector<OutputVertexData> m_transformed;
+
+  // True while UploadUtilityVertices fills the OpenGL buffers.
+  bool m_uploading_utility_vertices = false;
 };

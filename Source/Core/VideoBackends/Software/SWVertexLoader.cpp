@@ -33,6 +33,45 @@ SWVertexLoader::SWVertexLoader() = default;
 
 SWVertexLoader::~SWVertexLoader() = default;
 
+void SWVertexLoader::UploadUtilityVertices(const void* vertices, u32 vertex_stride,
+                                           u32 num_vertices, const u16* indices, u32 num_indices,
+                                           u32* out_base_vertex, u32* out_base_index)
+{
+  m_uploading_utility_vertices = true;
+  VertexManagerBase::UploadUtilityVertices(vertices, vertex_stride, num_vertices, indices,
+                                           num_indices, out_base_vertex, out_base_index);
+  m_uploading_utility_vertices = false;
+}
+
+void SWVertexLoader::ResetBuffer(u32 vertex_stride)
+{
+  if (m_uploading_utility_vertices)
+    OGL::VertexManager::ResetBuffer(vertex_stride);
+  else
+    VertexManagerBase::ResetBuffer(vertex_stride);
+}
+
+void SWVertexLoader::CommitBuffer(u32 num_vertices, u32 vertex_stride, u32 num_indices,
+                                  u32* out_base_vertex, u32* out_base_index)
+{
+  if (m_uploading_utility_vertices)
+  {
+    OGL::VertexManager::CommitBuffer(num_vertices, vertex_stride, num_indices, out_base_vertex,
+                                     out_base_index);
+  }
+  else
+  {
+    VertexManagerBase::CommitBuffer(num_vertices, vertex_stride, num_indices, out_base_vertex,
+                                    out_base_index);
+  }
+}
+
+void SWVertexLoader::BindCommittedBuffer(u32 vertex_stride)
+{
+  if (m_uploading_utility_vertices)
+    OGL::VertexManager::BindCommittedBuffer(vertex_stride);
+}
+
 DataReader SWVertexLoader::PrepareForAdditionalData(OpcodeDecoder::Primitive primitive, u32 count,
                                                     u32 stride, bool cullall)
 {

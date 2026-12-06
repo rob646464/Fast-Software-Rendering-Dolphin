@@ -140,9 +140,9 @@ public:
 
   // Utility pipeline drawing (e.g. EFB copies, post-processing, UI).
   virtual void UploadUtilityUniforms(const void* uniforms, u32 uniforms_size);
-  void UploadUtilityVertices(const void* vertices, u32 vertex_stride, u32 num_vertices,
-                             const u16* indices, u32 num_indices, u32* out_base_vertex,
-                             u32* out_base_index);
+  virtual void UploadUtilityVertices(const void* vertices, u32 vertex_stride, u32 num_vertices,
+                                     const u16* indices, u32 num_indices, u32* out_base_vertex,
+                                     u32* out_base_index);
 
   // Determine how many bytes there are in each element of the texel buffer.
   // Needed for alignment and stride calculations.

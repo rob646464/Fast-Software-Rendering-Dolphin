@@ -644,12 +644,21 @@ void VertexManagerBase::Flush()
 
     if (!skip)
     {
-      UpdatePipelineConfig();
-      UpdatePipelineObject();
-      if (m_current_pipeline_object)
+      if (g_backend_info.bRendersInSoftware)
       {
-        ProcessEmulatedMesh(pixel_shader_manager, geometry_shader_manager,
-                            m_current_pipeline_object, sampled_textures);
+        // Drawn on the CPU: no host shaders or pipeline needed.
+        ProcessEmulatedMesh(pixel_shader_manager, geometry_shader_manager, nullptr,
+                            sampled_textures);
+      }
+      else
+      {
+        UpdatePipelineConfig();
+        UpdatePipelineObject();
+        if (m_current_pipeline_object)
+        {
+          ProcessEmulatedMesh(pixel_shader_manager, geometry_shader_manager,
+                              m_current_pipeline_object, sampled_textures);
+        }
       }
     }
 
@@ -1071,15 +1080,18 @@ void VertexManagerBase::DrawSubmittedDrawData(FramebufferManager* /*framebuffer_
 {
   BindCommittedBuffer(draw_call_data.vertex_stride);
 
-  // Now we can upload uniforms, as nothing else will override them.
-  UploadUniforms();
-
-  g_gfx->SetPipeline(draw_call_data.pipeline);
-
-  for (const SubmittedSampledTexture& texture : draw_call_data.textures)
+  if (!g_backend_info.bRendersInSoftware)
   {
-    g_gfx->SetTexture(texture.index, texture.entry->texture.get());
-    g_gfx->SetSamplerState(texture.index, texture.sampler);
+    // Now we can upload uniforms, as nothing else will override them.
+    UploadUniforms();
+
+    g_gfx->SetPipeline(draw_call_data.pipeline);
+
+    for (const SubmittedSampledTexture& texture : draw_call_data.textures)
+    {
+      g_gfx->SetTexture(texture.index, texture.entry->texture.get());
+      g_gfx->SetSamplerState(texture.index, texture.sampler);
+    }
   }
 
   u32 base_vertex = draw_call_data.base_vertex;

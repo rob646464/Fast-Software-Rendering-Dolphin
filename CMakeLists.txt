@@ -111,7 +111,6 @@ option(ENABLE_HEADLESS "Enables running Dolphin as a headless variant" OFF)
 option(ENABLE_CUBEB "Enables Cubeb sound backend" ON)
 option(ENABLE_LLVM "Enables LLVM support, for disassembly" ON)
 option(ENABLE_TESTS "Enables building the unit tests" ON)
-option(ENABLE_VULKAN "Enables vulkan video backend" ON)
 option(USE_DISCORD_PRESENCE "Enables Discord Rich Presence, show the current game on Discord" ON)
 option(USE_MGBA "Enables GBA controllers emulation using libmgba" ON)
 option(ENABLE_AUTOUPDATE "Enables support for automatic updates" ON)
@@ -631,19 +630,6 @@ if(WIN32 OR APPLE)
   dolphin_add_bundled_library(SPIRV-Cross Externals/spirv_cross)
 endif()
 dolphin_add_bundled_library(TinyGLTF Externals/tinygltf)
-
-if(ENABLE_VULKAN)
-  add_definitions(-DHAS_VULKAN)
-
-  if(APPLE AND USE_BUNDLED_MOLTENVK)
-    dolphin_add_bundled_library(MoltenVK Externals/MoltenVK)
-  endif()
-
-
-  if (ANDROID AND _M_ARM_64)
-    dolphin_add_bundled_library(libadrenotools Externals/libadrenotools)
-  endif()
-endif()
 
 if(NOT (WIN32 AND _M_ARM_64))
   # OpenGL is available on all platforms except windows-arm64

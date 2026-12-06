@@ -13,7 +13,7 @@ namespace OGL
 class OGLFramebuffer;
 class OGLTexture;
 
-class OGLGfx final : public AbstractGfx
+class OGLGfx : public AbstractGfx
 {
 public:
   OGLGfx(std::unique_ptr<GLContext> main_gl_context, float backbuffer_scale);

@@ -60,6 +60,8 @@ public:
 
   virtual void SetPipeline(const AbstractPipeline* pipeline) {}
   virtual void SetScissorRect(const MathUtil::Rectangle<int>& rc) {}
+  // The scissor rect of the emulated GPU changed (BPFunctions::SetScissorAndViewport).
+  virtual void SetEmulatedScissorRect(const MathUtil::Rectangle<int>& rc) { SetScissorRect(rc); }
   virtual void SetTexture(u32 index, const AbstractTexture* texture) {}
   virtual void SetSamplerState(u32 index, const SamplerState& state) {}
   virtual void SetComputeImageTexture(u32 index, AbstractTexture* texture, bool read, bool write) {}

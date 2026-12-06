@@ -5,8 +5,6 @@
 
 #include <cstring>
 
-#include "VideoBackends/Software/CopyRegion.h"
-#include "VideoBackends/Software/SWGfx.h"
 
 namespace SW
 {
@@ -45,20 +43,6 @@ void CopyTextureData(const TextureConfig& src_config, const u8* src_ptr, u32 src
   }
 }
 }  // namespace
-
-void SWGfx::ScaleTexture(AbstractFramebuffer* dst_framebuffer,
-                         const MathUtil::Rectangle<int>& dst_rect,
-                         const AbstractTexture* src_texture,
-                         const MathUtil::Rectangle<int>& src_rect)
-{
-  const SWTexture* software_source_texture = static_cast<const SWTexture*>(src_texture);
-  SWTexture* software_dest_texture = static_cast<SWTexture*>(dst_framebuffer->GetColorAttachment());
-
-  CopyRegion(reinterpret_cast<const Pixel*>(software_source_texture->GetData(0, 0)), src_rect,
-             src_texture->GetWidth(), src_texture->GetHeight(),
-             reinterpret_cast<Pixel*>(software_dest_texture->GetData(0, 0)), dst_rect,
-             dst_framebuffer->GetWidth(), dst_framebuffer->GetHeight());
-}
 
 SWTexture::SWTexture(const TextureConfig& tex_config) : AbstractTexture(tex_config)
 {

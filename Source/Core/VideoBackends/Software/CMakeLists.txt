@@ -16,8 +16,6 @@ add_library(videosoftware
   SWEfbInterface.h
   SWGfx.cpp
   SWGfx.h
-  SWOGLWindow.cpp
-  SWOGLWindow.h
   SWTexture.cpp
   SWTexture.h
   SWVertexLoader.cpp
@@ -37,6 +35,7 @@ target_link_libraries(videosoftware
 PUBLIC
   common
   videocommon
+  videoogl
 PRIVATE
   xxhash::xxhash
 )

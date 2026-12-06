@@ -181,6 +181,10 @@ struct BackendInfo
   bool bSupportsGLLayerInFS = true;
   bool bSupportsHDROutput = false;
   bool bSupportsUnrestrictedDepthRange = false;
+
+  // The emulated GPU is drawn on the CPU (software renderer); the host API is only used to show
+  // the finished image, post-processing and the on-screen display. No game shaders or pipelines.
+  bool bRendersInSoftware = false;
 };
 
 extern BackendInfo g_backend_info;
