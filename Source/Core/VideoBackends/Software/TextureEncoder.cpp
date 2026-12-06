@@ -20,6 +20,9 @@
 
 namespace TextureEncoder
 {
+// Bytes per EFB pixel (see EfbInterface::GetPixelPointer).
+constexpr int EFB_BPP = EfbInterface::EFB_BYTES_PER_PIXEL;
+
 static inline void RGBA_to_RGBA8(const u8* src, u8* r, u8* g, u8* b, u8* a)
 {
   u32 srcColor = *(u32*)src;
@@ -62,9 +65,9 @@ static inline void BoxfilterRGBA_to_RGBA8(const u8* src, u8* r, u8* g, u8* b, u8
       g16 += (srcColor >> 12) & 0x3f;
       r16 += (srcColor >> 18) & 0x3f;
 
-      src += 3;  // move to next pixel
+      src += EFB_BPP;  // move to next pixel
     }
-    src += (640 - 2) * 3;  // move to next line
+    src += (640 - 2) * EFB_BPP;  // move to next line
   }
 
   *r = r16 + (r16 >> 6);
@@ -87,9 +90,9 @@ static inline void BoxfilterRGBA_to_RGB8(const u8* src, u8* r, u8* g, u8* b)
       g16 += (srcColor >> 12) & 0x3f;
       r16 += (srcColor >> 18) & 0x3f;
 
-      src += 3;  // move to next pixel
+      src += EFB_BPP;  // move to next pixel
     }
-    src += (640 - 2) * 3;  // move to next line
+    src += (640 - 2) * EFB_BPP;  // move to next line
   }
 
   *r = r16 + (r16 >> 6);
@@ -109,9 +112,9 @@ static inline void BoxfilterRGBA_to_x8(const u8* src, u8* x8, int shift)
 
       x16 += (srcColor >> shift) & 0x3f;
 
-      src += 3;  // move to next pixel
+      src += EFB_BPP;  // move to next pixel
     }
-    src += (640 - 2) * 3;  // move to next line
+    src += (640 - 2) * EFB_BPP;  // move to next line
   }
 
   *x8 = x16 + (x16 >> 6);
@@ -131,9 +134,9 @@ static inline void BoxfilterRGBA_to_xx8(const u8* src, u8* x1, u8* x2, int shift
       x16_1 += (srcColor >> shift1) & 0x3f;
       x16_2 += (srcColor >> shift2) & 0x3f;
 
-      src += 3;  // move to next pixel
+      src += EFB_BPP;  // move to next pixel
     }
-    src += (640 - 2) * 3;  // move to next line
+    src += (640 - 2) * EFB_BPP;  // move to next line
   }
 
   *x1 = x16_1 + (x16_1 >> 6);
@@ -152,9 +155,9 @@ static inline void BoxfilterRGB_to_RGB8(const u8* src, u8* r, u8* g, u8* b)
       g16 += src[1];
       r16 += src[2];
 
-      src += 3;  // move to next pixel
+      src += EFB_BPP;  // move to next pixel
     }
-    src += (640 - 2) * 3;  // move to next line
+    src += (640 - 2) * EFB_BPP;  // move to next line
   }
 
   *r = r16 >> 2;
@@ -172,9 +175,9 @@ static inline void BoxfilterRGB_to_x8(const u8* src, u8* x8, int comp)
     {
       x16 += src[comp];
 
-      src += 3;  // move to next pixel
+      src += EFB_BPP;  // move to next pixel
     }
-    src += (640 - 2) * 3;  // move to next line
+    src += (640 - 2) * EFB_BPP;  // move to next line
   }
 
   *x8 = x16 >> 2;
@@ -192,9 +195,9 @@ static inline void BoxfilterRGB_to_xx8(const u8* src, u8* x1, u8* x2, int comp1,
       x16_1 += src[comp1];
       x16_2 += src[comp2];
 
-      src += 3;  // move to next pixel
+      src += EFB_BPP;  // move to next pixel
     }
-    src += (640 - 2) * 3;  // move to next line
+    src += (640 - 2) * EFB_BPP;  // move to next line
   }
 
   *x1 = x16_1 >> 2;
@@ -228,7 +231,7 @@ static void SetSpans(int sBlkSize, int tBlkSize, s32* tSpan, s32* sBlkSpan, s32*
   u32 width = bpmem.copyTexSrcWH.x >> bpmem.triggerEFBCopy.half_scale;
   u32 alignedWidth = Common::AlignUp(width + 1, sBlkSize);
 
-  u32 readStride = 3 << bpmem.triggerEFBCopy.half_scale;
+  u32 readStride = EFB_BPP << bpmem.triggerEFBCopy.half_scale;
 
   *tSpan = (640 - sBlkSize) *
            readStride;  // bytes to advance src pointer after each row of texels in a block
@@ -245,7 +248,7 @@ static void SetSpans(int sBlkSize, int tBlkSize, s32* tSpan, s32* sBlkSpan, s32*
   {                                                                                                \
     if (s_row_count > 1 && tBlk % s_row_count != s_row_index)                                      \
     {                                                                                              \
-      src += 640 * tBlkSize * (3 << bpmem.triggerEFBCopy.half_scale);                              \
+      src += 640 * tBlkSize * (EFB_BPP << bpmem.triggerEFBCopy.half_scale);                        \
       dstBlockStart += writeStride;                                                                \
       continue;                                                                                    \
     }                                                                                              \
@@ -282,7 +285,7 @@ static void EncodeRGBA6(u8* dst, const u8* src, EFBCopyFormat format, bool yuv)
   u16 sBlkCount, tBlkCount, sBlkSize, tBlkSize;
   s32 tSpan, sBlkSpan, tBlkSpan, writeStride;
   u8 r, g, b, a;
-  u32 readStride = 3;
+  u32 readStride = EFB_BPP;
   u8* dstBlockStart = dst;
 
   switch (format)
@@ -525,7 +528,7 @@ static void EncodeRGBA6halfscale(u8* dst, const u8* src, EFBCopyFormat format, b
   u16 sBlkCount, tBlkCount, sBlkSize, tBlkSize;
   s32 tSpan, sBlkSpan, tBlkSpan, writeStride;
   u8 r, g, b, a;
-  u32 readStride = 6;
+  u32 readStride = EFB_BPP * 2;
   u8* dstBlockStart = dst;
 
   switch (format)
@@ -763,7 +766,7 @@ static void EncodeRGB8(u8* dst, const u8* src, EFBCopyFormat format, bool yuv)
 {
   u16 sBlkCount, tBlkCount, sBlkSize, tBlkSize;
   s32 tSpan, sBlkSpan, tBlkSpan, writeStride;
-  u32 readStride = 3;
+  u32 readStride = EFB_BPP;
   u8* dstBlockStart = dst;
 
   switch (format)
@@ -984,7 +987,7 @@ static void EncodeRGB8halfscale(u8* dst, const u8* src, EFBCopyFormat format, bo
   u16 sBlkCount, tBlkCount, sBlkSize, tBlkSize;
   s32 tSpan, sBlkSpan, tBlkSpan, writeStride;
   u8 r, g, b;
-  u32 readStride = 6;
+  u32 readStride = EFB_BPP * 2;
   u8* dstBlockStart = dst;
 
   switch (format)
@@ -1218,7 +1221,7 @@ static void EncodeZ24(u8* dst, const u8* src, EFBCopyFormat format)
 {
   u16 sBlkCount, tBlkCount, sBlkSize, tBlkSize;
   s32 tSpan, sBlkSpan, tBlkSpan, writeStride;
-  u32 readStride = 3;
+  u32 readStride = EFB_BPP;
   u8* dstBlockStart = dst;
 
   switch (format)
@@ -1326,7 +1329,7 @@ static void EncodeZ24halfscale(u8* dst, const u8* src, EFBCopyFormat format)
 {
   u16 sBlkCount, tBlkCount, sBlkSize, tBlkSize;
   s32 tSpan, sBlkSpan, tBlkSpan, writeStride;
-  u32 readStride = 6;
+  u32 readStride = EFB_BPP * 2;
   u8 r, g, b;
   u8* dstBlockStart = dst;
 

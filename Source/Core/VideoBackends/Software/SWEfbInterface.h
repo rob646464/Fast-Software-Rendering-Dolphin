@@ -52,6 +52,9 @@ void SetDepth(u16 x, u16 y, u32 depth);
 void SetColor(const BPMemory& bp, u16 x, u16 y, u8* color);
 void SetDepth(const BPMemory& bp, u16 x, u16 y, u32 depth);
 
+// Each EFB pixel is stored as a little-endian u32 holding its 24 bits (the top byte is 0). Rows
+// are EFB_WIDTH pixels long, and the depth buffer follows the color buffer.
+constexpr int EFB_BYTES_PER_PIXEL = 4;
 u8* GetPixelPointer(u16 x, u16 y, bool depth);
 
 void EncodeXFB(u8* xfb_in_ram, u32 memory_stride, const MathUtil::Rectangle<int>& source_rect,

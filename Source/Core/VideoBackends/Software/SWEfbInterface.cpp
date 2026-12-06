@@ -24,35 +24,34 @@
 
 namespace EfbInterface
 {
-static std::array<u8, EFB_WIDTH * EFB_HEIGHT * 6> efb;
+// Each pixel's 24 bits are kept in the low bits of a u32 (the top byte is always 0): colors
+// first, then depths. The copy encoders read this layout (see GetPixelPointer).
+alignas(64) static std::array<u32, EFB_WIDTH * EFB_HEIGHT * 2> efb;
 
 static std::array<u32, PQ_NUM_MEMBERS> perf_values;
 
 static inline u32 GetColorOffset(u16 x, u16 y)
 {
-  return (x + y * EFB_WIDTH) * 3;
+  return x + y * EFB_WIDTH;
 }
 
 static inline u32 GetDepthOffset(u16 x, u16 y)
 {
-  constexpr u32 depth_buffer_start = EFB_WIDTH * EFB_HEIGHT * 3;
+  constexpr u32 depth_buffer_start = EFB_WIDTH * EFB_HEIGHT;
 
-  return (x + y * EFB_WIDTH) * 3 + depth_buffer_start;
+  return x + y * EFB_WIDTH + depth_buffer_start;
 }
 
-// Each EFB pixel occupies 3 bytes. Only those 3 bytes are read and written, so that pixels
-// owned by different rasterizer threads never share a memory access (the 4th byte of the last
-// pixel of a row is the first byte of the next row).
+// Reads the 24 bits of a pixel (the top byte is 0).
 static inline u32 Read24(u32 offset)
 {
-  u32 value = 0;
-  std::memcpy(&value, &efb[offset], 3);
-  return value;
+  return efb[offset];
 }
 
+// Writes the low 24 bits of value to a pixel.
 static inline void Write24(u32 offset, u32 value)
 {
-  std::memcpy(&efb[offset], &value, 3);
+  efb[offset] = value & 0x00ffffff;
 }
 
 static DOLPHIN_FORCE_INLINE void SetPixelAlphaOnly(const BPMemory& bp, u32 offset, u8 a)
@@ -638,8 +637,8 @@ static u32 GetDepth(u16 x, u16 y)
 u8* GetPixelPointer(u16 x, u16 y, bool depth)
 {
   if (depth)
-    return &efb[GetDepthOffset(x, y)];
-  return &efb[GetColorOffset(x, y)];
+    return reinterpret_cast<u8*>(&efb[GetDepthOffset(x, y)]);
+  return reinterpret_cast<u8*>(&efb[GetColorOffset(x, y)]);
 }
 
 void EncodeXFB(u8* xfb_in_ram, u32 memory_stride, const MathUtil::Rectangle<int>& source_rect,
