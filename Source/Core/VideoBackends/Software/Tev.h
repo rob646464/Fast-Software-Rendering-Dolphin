@@ -113,6 +113,10 @@ class Tev
   std::array<TevColor, 4> KonstantColors;
   // The initial values of the registers for every pixel of the batch.
   std::array<TevColor, 4> m_initial_regs;
+  // TevAlphaTest's result for each alpha value, for the alpha test settings in m_alpha_test_key
+  // (bits 0-23 of the register, or ~0 before the first batch).
+  std::array<bool, 256> m_alpha_pass{};
+  u32 m_alpha_test_key = ~0u;
   // Fog parameters of the batch.
   float m_fog_a = 0;
   float m_fog_c = 0;

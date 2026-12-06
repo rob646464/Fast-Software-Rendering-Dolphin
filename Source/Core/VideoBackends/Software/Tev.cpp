@@ -747,7 +747,7 @@ void Tev::Draw()
   u8 output[4] = {(u8)Reg[alpha_index].a, (u8)Reg[color_index].b, (u8)Reg[color_index].g,
                   (u8)Reg[color_index].r};
 
-  if (!TevAlphaTest(bp, output[ALP_C]))
+  if (!m_alpha_pass[output[ALP_C]])
     return;
 
   // z texture
@@ -900,6 +900,13 @@ void Tev::SetBatchState(const BatchState& state)
     m_initial_regs[i].g = state.colors[i][1];
     m_initial_regs[i].b = state.colors[i][2];
     m_initial_regs[i].a = state.colors[i][3];
+  }
+  const u32 alpha_test_key = state.bp.alpha_test.hex & 0x00ffffff;
+  if (alpha_test_key != m_alpha_test_key)
+  {
+    m_alpha_test_key = alpha_test_key;
+    for (int alpha = 0; alpha < 256; alpha++)
+      m_alpha_pass[alpha] = TevAlphaTest(state.bp, alpha);
   }
   m_fog_a = state.bp.fog.GetA();
   m_fog_c = state.bp.fog.GetC();
