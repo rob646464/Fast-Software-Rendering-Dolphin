@@ -13,6 +13,7 @@
 #include <span>
 
 #include "Common/CommonTypes.h"
+#include "Common/Intrinsics.h"
 #include "Common/MsgHandler.h"
 #include "Common/SpanUtils.h"
 #include "Core/HW/Memmap.h"
@@ -474,7 +475,7 @@ void ClearCache()
 void SampleMip(const BatchState& state, s32 s, s32 t, s32 mip, bool linear, u8 texmap,
                u8* sample)
 {
-  auto texUnit = state.bp.tex.GetUnit(texmap);
+  const auto& texUnit = state.bp.tex.GetUnit(texmap);
   const TexMode0& tm0 = texUnit.texMode0;
 
   const DecodedLevel& level = GetLevel(state, texmap, mip);
@@ -505,13 +506,40 @@ void SampleMip(const BatchState& state, s32 s, s32 t, s32 mip, bool linear, u8 t
     int imageTPlus1 = imageT + 1;
     const int fractT = t & 0x7f;
 
-    u8 sampledTex[4];
-    u32 texel[4];
-
     WrapCoord(&imageS, tm0.wrap_s, image_width);
     WrapCoord(&imageT, tm0.wrap_t, image_height);
     WrapCoord(&imageSPlus1, tm0.wrap_s, image_width);
     WrapCoord(&imageTPlus1, tm0.wrap_t, image_height);
+
+#if defined(_M_X86_64)
+    // Same integer math as the scalar path below: every product and sum fits in 31 bits.
+    const u32* row0 = &level.texels[size_t(imageT) * size_t(level.width)];
+    const u32* row1 = &level.texels[size_t(imageTPlus1) * size_t(level.width)];
+    const __m128i zero = _mm_setzero_si128();
+    const __m128i top = _mm_unpacklo_epi8(
+        _mm_unpacklo_epi8(_mm_cvtsi32_si128(static_cast<int>(row0[imageS])),
+                          _mm_cvtsi32_si128(static_cast<int>(row0[imageSPlus1]))),
+        zero);
+    const __m128i bottom = _mm_unpacklo_epi8(
+        _mm_unpacklo_epi8(_mm_cvtsi32_si128(static_cast<int>(row1[imageS])),
+                          _mm_cvtsi32_si128(static_cast<int>(row1[imageSPlus1]))),
+        zero);
+    const int w00 = (128 - fractS) * (128 - fractT);
+    const int w10 = fractS * (128 - fractT);
+    const int w01 = (128 - fractS) * fractT;
+    const int w11 = fractS * fractT;
+    const __m128i weights_top = _mm_set1_epi32(w00 | (w10 << 16));
+    const __m128i weights_bottom = _mm_set1_epi32(w01 | (w11 << 16));
+    __m128i sum = _mm_add_epi32(_mm_madd_epi16(top, weights_top),
+                                _mm_madd_epi16(bottom, weights_bottom));
+    sum = _mm_srli_epi32(sum, 14);
+    sum = _mm_packs_epi32(sum, sum);
+    sum = _mm_packus_epi16(sum, sum);
+    const u32 result = static_cast<u32>(_mm_cvtsi128_si32(sum));
+    std::memcpy(sample, &result, sizeof(result));
+#else
+    u8 sampledTex[4];
+    u32 texel[4];
 
     FetchTexel(level, imageS, imageT, sampledTex);
     SetTexel(sampledTex, texel, (128 - fractS) * (128 - fractT));
@@ -529,6 +557,7 @@ void SampleMip(const BatchState& state, s32 s, s32 t, s32 mip, bool linear, u8 t
     sample[1] = (u8)(texel[1] >> 14);
     sample[2] = (u8)(texel[2] >> 14);
     sample[3] = (u8)(texel[3] >> 14);
+#endif
   }
   else
   {
