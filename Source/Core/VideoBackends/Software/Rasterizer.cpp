@@ -1452,7 +1452,7 @@ static void Draw(RasterContext& ctx, s32 x, s32 y, s32 xi, s32 yi)
 static inline void CalculateLOD(const BPMemory& bp, const RasterBlock& rasterBlock, s32* lodp,
                                 bool* linear, u32 texmap, u32 texcoord)
 {
-  auto texUnit = bp.tex.GetUnit(texmap);
+  const auto& texUnit = bp.tex.GetUnit(texmap);
 
   // LOD calculation requires data from the texture mode for bias, etc.
   // it does not seem to use the actual texture size

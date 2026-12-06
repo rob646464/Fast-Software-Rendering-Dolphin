@@ -427,7 +427,9 @@ static void Dither(const BPMemory& bp, u16 x, u16 y, u8* color)
 void BlendTev(const BPMemory& bp, u16 x, u16 y, u8* color)
 {
   const u32 offset = GetColorOffset(x, y);
-  u32 dstClr = GetPixelColor(bp, offset);
+  // The destination color is only needed for blending and logic ops.
+  const bool reads_dst = bp.blendmode.blend_enable || bp.blendmode.logic_op_enable;
+  u32 dstClr = reads_dst ? GetPixelColor(bp, offset) : 0;
 
   u8* dstClrPtr = (u8*)&dstClr;
 

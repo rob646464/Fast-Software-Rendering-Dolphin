@@ -89,7 +89,7 @@ void Sample(const BatchState& state, s32 s, s32 t, s32 lod, bool linear, u8 texm
   bool mipLinear = false;
 
 #if (ALLOW_MIPMAP)
-  auto texUnit = state.bp.tex.GetUnit(texmap);
+  const auto& texUnit = state.bp.tex.GetUnit(texmap);
   const TexMode0& tm0 = texUnit.texMode0;
 
   const s32 lodFract = lod & 0xf;
@@ -145,7 +145,7 @@ struct LevelSource
 
 LevelSource GetLevelSource(const BPMemory& bp, u8 texmap, s32 mip)
 {
-  auto texUnit = bp.tex.GetUnit(texmap);
+  const auto& texUnit = bp.tex.GetUnit(texmap);
   const TexImage0& ti0 = texUnit.texImage0;
   const TexTLUT& texTlut = texUnit.texTlut;
 
