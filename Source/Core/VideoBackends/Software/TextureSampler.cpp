@@ -283,6 +283,31 @@ struct HashedParams
   u32 tlut_size;
 };
 
+// Hashes an image span for the cache key. Large images (such as full-screen EFB copies that some
+// games sample in every batch) are hashed in chunks on the helper threads, and the key is then
+// the hash of the chunk hashes. Either way the key only identifies the bytes, so the decoded
+// level is the same.
+XXH128_hash_t HashImage(std::span<const u8> image, bool on_gpu_thread)
+{
+  constexpr size_t CHUNK_SIZE = 64 * 1024;
+  constexpr size_t MAX_CHUNKS = 64;
+  if (!on_gpu_thread || image.size() < 8 * CHUNK_SIZE || !Rasterizer::HasChunkHelpers())
+    return XXH3_128bits(image.data(), image.size());
+
+  const size_t chunk_size =
+      std::max(CHUNK_SIZE, (image.size() + MAX_CHUNKS - 1) / MAX_CHUNKS);
+  const u32 num_chunks = static_cast<u32>((image.size() + chunk_size - 1) / chunk_size);
+  std::array<XXH128_hash_t, MAX_CHUNKS> chunk_hashes;
+  const auto hash_chunk = [&](u32 chunk) {
+    const size_t first = size_t(chunk) * chunk_size;
+    chunk_hashes[chunk] =
+        XXH3_128bits(image.data() + first, std::min(chunk_size, image.size() - first));
+  };
+  Rasterizer::StartChunks(hash_chunk, num_chunks);
+  Rasterizer::FinishChunks();
+  return XXH3_128bits(chunk_hashes.data(), num_chunks * sizeof(XXH128_hash_t));
+}
+
 
 // on_gpu_thread: whether this is the GPU thread, which may decode on the vertex helper threads.
 const DecodedLevel* LookupLevel(const BPMemory& bp, u8 texmap, s32 mip, bool on_gpu_thread)
@@ -331,7 +356,7 @@ const DecodedLevel* LookupLevel(const BPMemory& bp, u8 texmap, s32 mip, bool on_
     XXH128_hash_t image;
     XXH128_hash_t image_odd;
     XXH128_hash_t tlut;
-  } hashes = {hashed_params, XXH3_128bits(image.data(), image.size()), {}, {}};
+  } hashes = {hashed_params, HashImage(image, on_gpu_thread), {}, {}};
   if (!image_odd.empty())
     hashes.image_odd = XXH3_128bits(image_odd.data(), image_odd.size());
   if (!tlut.empty())
