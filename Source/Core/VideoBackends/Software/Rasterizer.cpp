@@ -261,11 +261,11 @@ static constexpr int LANES_PER_WORKER = 8;
 static constexpr int MAX_LANES = 96;
 // Unclaimed lanes with work above which a worker wakes up all sleeping workers.
 static constexpr int WAKE_ALL_LANES = 4;
-static constexpr u64 JOB_RING_SIZE = 8192;
+static constexpr u64 JOB_RING_SIZE = 32768;
 // Jobs queued before they're made visible to the workers (all queued jobs are made visible at the
 // end of each batch and before waiting for the workers).
 static constexpr u64 PUBLISH_JOBS = 8;
-static constexpr u64 BATCH_RING_SIZE = 256;
+static constexpr u64 BATCH_RING_SIZE = 1024;
 // Pauses that an idle vertex helper spins for before sleeping: batches often come in quick
 // succession, and waking up a sleeping helper takes longer than transforming a small batch.
 static constexpr int HELPER_SPIN = 16384;
