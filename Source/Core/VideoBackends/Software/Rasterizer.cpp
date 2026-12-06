@@ -5,9 +5,11 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstddef>
 #include <cstring>
 #include <memory>
 #include <thread>
+#include <type_traits>
 #include <vector>
 
 #ifdef _WIN32
@@ -155,8 +157,6 @@ struct TriangleJob
 
   Slope ZSlope;
   Slope WSlope;
-  Slope ColorSlopes[2][4];
-  Slope TexSlopes[8][3];
 
   // Half-edge constants
   s32 C1, C2, C3;
@@ -174,7 +174,20 @@ struct TriangleJob
 
   // Callbacks only
   const std::function<void(int, int)>* callback;
+
+  // Only the first numcolchans / numtexgens of these are set (and read). TexSlopes comes last so
+  // that the unused ones don't need to be copied (see JobSize).
+  Slope ColorSlopes[2][4];
+  Slope TexSlopes[8][3];
 };
+static_assert(std::is_trivially_copyable_v<TriangleJob>);
+static_assert(std::is_standard_layout_v<TriangleJob>);
+
+// The part of a triangle job that is used when there are num_texgens texture coordinates.
+static constexpr size_t JobSize(u32 num_texgens)
+{
+  return offsetof(TriangleJob, TexSlopes) + num_texgens * sizeof(TriangleJob::TexSlopes[0]);
+}
 
 // Per-pixel state that a batch starts from, for batches that read left-over state that they never
 // write themselves (see GetCarryMode).
@@ -1881,7 +1894,10 @@ namespace
 // The triangles that a chunk of a triangle list turned into, set up on a helper thread.
 struct PreparedChunk
 {
+  // The first num_jobs are this chunk's jobs; the vector only grows, so that jobs aren't
+  // constructed over and over.
   std::vector<TriangleJob> jobs;
+  u32 num_jobs = 0;
   u32 rejected = 0;
   u32 culled = 0;
   u32 clipped = 0;
@@ -1922,7 +1938,9 @@ public:
       TriangleEdges edges;
       if (!ComputeTriangleEdges(v0, v1, v2, scissor, edges))
         continue;
-      FillTriangleJob(m_out.jobs.emplace_back(), edges, v0, v1, v2, scissor,
+      if (m_out.num_jobs == m_out.jobs.size())
+        m_out.jobs.emplace_back();
+      FillTriangleJob(m_out.jobs[m_out.num_jobs++], edges, v0, v1, v2, scissor,
                       m_zfreeze ? m_frozen_zslope : m_out.zslope);
     }
   }
@@ -1958,12 +1976,13 @@ void DrawTriangleList(const OutputVertexData* vertices, u32 first_index, const u
   // written below (and only when zfreeze is off, in which case the helpers don't read it).
   const bool zfreeze = bpmem.genMode.zfreeze;
   const Slope frozen_zslope = ZSlope;
+  const size_t job_size = JobSize(bpmem.genMode.numtexgens);
 
   const auto prepare_chunk = [&](u32 chunk) {
     if (!t_clip_context)
       t_clip_context = Clipper::CreateContext();
     PreparedChunk& out = s_prepared_chunks[chunk];
-    out.jobs.clear();
+    out.num_jobs = 0;
     out.rejected = out.culled = out.clipped = out.drawn = 0;
     out.has_zslope = false;
     PreparingSink sink(out, frozen_zslope, zfreeze);
@@ -1996,10 +2015,10 @@ void DrawTriangleList(const OutputVertexData* vertices, u32 first_index, const u
     ADDSTAT(g_stats.this_frame.num_triangles_clipped, out.clipped);
     ADDSTAT(g_stats.this_frame.num_triangles_drawn, out.drawn);
 
-    for (const TriangleJob& prepared : out.jobs)
+    for (u32 i = 0; i < out.num_jobs; i++)
     {
       TriangleJob& job = s_pool.AllocateJob();
-      job = prepared;
+      std::memcpy(static_cast<void*>(&job), &out.jobs[i], job_size);
       s_pool.PublishJob();
     }
     if (out.has_zslope)
