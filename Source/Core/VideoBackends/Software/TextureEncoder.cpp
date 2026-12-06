@@ -44,7 +44,9 @@ static inline u8 RGB8_to_I(u8 r, u8 g, u8 b)
 {
   // values multiplied by 256 to keep math integer
   u16 val = 4096 + 66 * r + 129 * g + 25 * b;
-  return val >> 8;
+  // Divided by 256 rounding .5 and higher up, as determined by hardware testing (see
+  // TextureConverterShaderGen and the XFB encoder in SWEfbInterface).
+  return static_cast<u8>((val >> 8) + ((val >> 7) & 1));
 }
 
 // box filter sampling averages 4 samples with the source texel being the top left of the box
