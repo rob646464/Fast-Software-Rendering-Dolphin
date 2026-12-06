@@ -35,7 +35,8 @@ static inline s16 Clamp1024(s16 in)
 }
 
 // Same as the InputRegType bitfields + combiner formula in Tev::Draw, without the bitfields.
-template <bool is_alpha>
+// Color and alpha round the same way: d - ((lerp + 127) >> 8) when subtracting, as on hardware
+// (gxtest; PixelShaderGen and the ubershaders do the same for both).
 static inline s16 CombineChannel(s32 a_in, s32 b_in, s32 c_in, s32 d_in, bool sub, u8 lshift,
                                  u8 rshift, s16 bias, s32 round)
 {
@@ -48,15 +49,8 @@ static inline s16 CombineChannel(s32 a_in, s32 b_in, s32 c_in, s32 d_in, bool su
   s32 temp = a * (256 - c) + (b * c);
   temp <<= lshift;
   temp += round;
-  if constexpr (is_alpha)
-  {
-    temp = sub ? (-temp >> 8) : (temp >> 8);
-  }
-  else
-  {
-    temp >>= 8;
-    temp = sub ? -temp : temp;
-  }
+  temp >>= 8;
+  temp = sub ? -temp : temp;
 
   s32 result = ((d + bias) << lshift) + temp;
   result = result >> rshift;
@@ -564,15 +558,9 @@ void Tev::Draw()
         __m128i temp = _mm_madd_epi16(ab, weights);
         temp = _mm_add_epi32(temp, load(lanes.round));
 
-        // color: sub ? -(temp >> 8) : temp >> 8; alpha: sub ? (-temp >> 8) : temp >> 8
-        const __m128i t1 = _mm_srai_epi32(temp, 8);
-        const __m128i t2 = _mm_srai_epi32(_mm_sub_epi32(zero, temp), 8);
-        const __m128i color_sub = load(lanes.color_sub);
-        const __m128i alpha_sub = load(lanes.alpha_sub);
-        const __m128i t =
-            _mm_or_si128(_mm_andnot_si128(_mm_or_si128(color_sub, alpha_sub), t1),
-                         _mm_or_si128(_mm_and_si128(color_sub, _mm_sub_epi32(zero, t1)),
-                                      _mm_and_si128(alpha_sub, t2)));
+        // sub ? -(temp >> 8) : temp >> 8, as (t ^ sub) - sub with sub = 0 or -1
+        const __m128i sub = load(lanes.sub);
+        const __m128i t = _mm_sub_epi32(_mm_xor_si128(_mm_srai_epi32(temp, 8), sub), sub);
 
         // (d + bias) << lshift, which fits in 16 bits
         __m128i db = _mm_add_epi32(d, load(lanes.bias));
@@ -615,11 +603,11 @@ void Tev::Draw()
                            *stage.alpha_in[3]};
 
       const CombinerProgram& cp = stage.color;
-      const s16 b = CombineChannel<false>(in_b[0], in_b[1], in_b[2], in_b[3], cp.sub, cp.lshift,
+      const s16 b = CombineChannel(in_b[0], in_b[1], in_b[2], in_b[3], cp.sub, cp.lshift,
                                           cp.rshift, cp.bias, cp.round);
-      const s16 g = CombineChannel<false>(in_g[0], in_g[1], in_g[2], in_g[3], cp.sub, cp.lshift,
+      const s16 g = CombineChannel(in_g[0], in_g[1], in_g[2], in_g[3], cp.sub, cp.lshift,
                                           cp.rshift, cp.bias, cp.round);
-      const s16 r = CombineChannel<false>(in_r[0], in_r[1], in_r[2], in_r[3], cp.sub, cp.lshift,
+      const s16 r = CombineChannel(in_r[0], in_r[1], in_r[2], in_r[3], cp.sub, cp.lshift,
                                           cp.rshift, cp.bias, cp.round);
       TevColor& cdest = Reg[cp.dest];
       if (cp.clamp)
@@ -636,7 +624,7 @@ void Tev::Draw()
       }
 
       const CombinerProgram& ap = stage.alpha;
-      const s16 a = CombineChannel<true>(in_a[0], in_a[1], in_a[2], in_a[3], ap.sub, ap.lshift,
+      const s16 a = CombineChannel(in_a[0], in_a[1], in_a[2], in_a[3], ap.sub, ap.lshift,
                                          ap.rshift, ap.bias, ap.round);
       Reg[ap.dest].a = ap.clamp ? Clamp255(a) : Clamp1024(a);
       continue;
@@ -721,7 +709,8 @@ void Tev::Draw()
       s32 temp = InputReg.a * (256 - c) + (InputReg.b * c);
       temp <<= ap.lshift;
       temp += ap.round;
-      temp = ap.sub ? (-temp >> 8) : (temp >> 8);
+      temp >>= 8;
+      temp = ap.sub ? -temp : temp;
 
       s32 result = ((InputReg.d + ap.bias) << ap.lshift) + temp;
       result = result >> ap.rshift;
@@ -1030,8 +1019,7 @@ void Tev::BuildStagePrograms()
         lanes.lmul_lo[2 * lane] = lmul;
         lanes.round[lane] = p.round;
         lanes.bias[lane] = p.bias;
-        lanes.color_sub[lane] = (!is_alpha && p.sub) ? -1 : 0;
-        lanes.alpha_sub[lane] = (is_alpha && p.sub) ? -1 : 0;
+        lanes.sub[lane] = p.sub ? -1 : 0;
         lanes.rshift[lane] = p.rshift ? -1 : 0;
         lanes.lo[lane] = p.clamp ? 0 : -1024;
         lanes.hi[lane] = p.clamp ? 255 : 1023;

@@ -286,8 +286,7 @@ class Tev
       std::array<u16, 8> lmul_lo;  // 1 << lshift in the low 16-bit half
       std::array<s32, 4> round;
       std::array<s32, 4> bias;
-      std::array<s32, 4> color_sub;  // all ones in color lanes when the color combiner subtracts
-      std::array<s32, 4> alpha_sub;  // all ones in the alpha lane when the alpha combiner subtracts
+      std::array<s32, 4> sub;  // all ones in the lanes whose combiner subtracts
       std::array<s32, 4> rshift;     // all ones in lanes that shift right by 1
       std::array<s16, 8> lo;         // clamp range (first 4)
       std::array<s16, 8> hi;
