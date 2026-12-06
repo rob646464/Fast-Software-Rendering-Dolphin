@@ -10,6 +10,7 @@
 
 #include "Common/CommonTypes.h"
 #include "Common/Inline.h"
+#include "Common/Intrinsics.h"
 #include "Common/Logging/Log.h"
 
 #include "Core/Config/GraphicsSettings.h"
@@ -330,6 +331,32 @@ static void BlendColor(const BPMemory& bp, u8* srcClr, u8* dstClr)
   u32 srcFactor = GetSourceFactor(srcClr, dstClr, bp.blendmode.src_factor);
   u32 dstFactor = GetDestinationFactor(srcClr, dstClr, bp.blendmode.dst_factor);
 
+#if defined(_M_X86_64)
+  {
+    // Same as the loop below, for all 4 channels at once. Products and sums fit in 32 bits, and
+    // the unsigned saturating pack clamps to 255.
+    const __m128i zero = _mm_setzero_si128();
+    u32 src, dst;
+    std::memcpy(&src, srcClr, sizeof(src));
+    std::memcpy(&dst, dstClr, sizeof(dst));
+    // 16-bit factors (byte + its top bit, 0 to 256)
+    __m128i factors = _mm_unpacklo_epi8(
+        _mm_unpacklo_epi8(_mm_cvtsi32_si128(static_cast<int>(srcFactor)),
+                          _mm_cvtsi32_si128(static_cast<int>(dstFactor))),
+        zero);
+    factors = _mm_add_epi16(factors, _mm_srli_epi16(factors, 7));
+    // source and destination channels, interleaved as 16-bit values
+    const __m128i colors = _mm_unpacklo_epi8(
+        _mm_unpacklo_epi8(_mm_cvtsi32_si128(static_cast<int>(src)),
+                          _mm_cvtsi32_si128(static_cast<int>(dst))),
+        zero);
+    __m128i result = _mm_srli_epi32(_mm_madd_epi16(colors, factors), 8);
+    result = _mm_packs_epi32(result, result);
+    result = _mm_packus_epi16(result, result);
+    const u32 blended = static_cast<u32>(_mm_cvtsi128_si32(result));
+    std::memcpy(dstClr, &blended, sizeof(blended));
+  }
+#else
   for (int i = 0; i < 4; i++)
   {
     // add MSB of factors to make their range 0 -> 256
@@ -345,6 +372,7 @@ static void BlendColor(const BPMemory& bp, u8* srcClr, u8* dstClr)
     dstFactor >>= 8;
     srcFactor >>= 8;
   }
+#endif
 }
 
 static void LogicBlend(u32 srcClr, u32* dstClr, LogicOp op)
