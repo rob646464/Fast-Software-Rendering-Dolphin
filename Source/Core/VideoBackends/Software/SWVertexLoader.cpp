@@ -161,6 +161,17 @@ bool SWVertexLoader::DrawParallel(const PortableVertexDeclaration& vdec, u32 num
   Rasterizer::StartChunks(transform_chunk,
                           (num_vertices + VERTICES_PER_CHUNK - 1) / VERTICES_PER_CHUNK);
 
+  if (m_current_primitive_type == PrimitiveType::Triangles)
+  {
+    // Clip and set up the triangles on the helper threads as well, once all vertices are
+    // transformed. (Indices left over after the last whole triangle draw nothing.)
+    Rasterizer::FinishChunks();
+    Rasterizer::DrawTriangleList(m_transformed.data(), min_index, m_cpu_index_buffer.data(),
+                                 num_indices / 3);
+    ADDSTAT(g_stats.this_frame.num_vertices_loaded, num_indices);
+    return true;
+  }
+
   for (u32 i = 0; i < num_indices; i++)
   {
     const u32 v = m_cpu_index_buffer[i] - min_index;

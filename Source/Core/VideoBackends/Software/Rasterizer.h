@@ -54,6 +54,13 @@ void UpdateZSlope(const OutputVertexData* v0, const OutputVertexData* v1,
 void DrawTriangleFrontFace(const OutputVertexData* v0, const OutputVertexData* v1,
                            const OutputVertexData* v2);
 
+// Draws the triangles of a triangle list (triangle t has the vertices
+// vertices[indices[3 * t + k] - first_index]), with the same results as passing each one to
+// Clipper::ProcessTriangle, but clipping and setting them up on the helper threads (see
+// StartChunks). Must be called on the GPU thread, with helper threads.
+void DrawTriangleList(const OutputVertexData* vertices, u32 first_index, const u16* indices,
+                      u32 num_triangles);
+
 
 struct RasterBlockPixel
 {

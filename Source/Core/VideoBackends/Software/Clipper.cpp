@@ -36,6 +36,8 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 #include "VideoBackends/Software/Clipper.h"
 
+#include <memory>
+
 #include "Common/Assert.h"
 
 #include "VideoBackends/Software/NativeVertexFormat.h"
@@ -53,13 +55,34 @@ enum
   NUM_INDICES = NUM_CLIPPED_VERTICES + 3
 };
 
-static OutputVertexData ClippedVertices[NUM_CLIPPED_VERTICES];
-static OutputVertexData* Vertices[NUM_INDICES];
+// Scratch space for clipping a primitive: the first three entries of vertices point to the
+// primitive's vertices, the others to clipped_vertices.
+struct ClipContext
+{
+  ClipContext()
+  {
+    for (int i = 0; i < NUM_CLIPPED_VERTICES; ++i)
+      vertices[i + 3] = &clipped_vertices[i];
+  }
+
+  OutputVertexData clipped_vertices[NUM_CLIPPED_VERTICES];
+  OutputVertexData* vertices[NUM_INDICES]{};
+};
+
+static ClipContext s_context;
 
 void Init()
 {
-  for (int i = 0; i < NUM_CLIPPED_VERTICES; ++i)
-    Vertices[i + 3] = &ClippedVertices[i];
+}
+
+std::unique_ptr<ClipContext, ClipContextDeleter> CreateContext()
+{
+  return std::unique_ptr<ClipContext, ClipContextDeleter>(new ClipContext);
+}
+
+void ClipContextDeleter::operator()(ClipContext* context) const
+{
+  delete context;
 }
 
 enum
@@ -99,7 +122,8 @@ static inline int CalcClipMask(const OutputVertexData* v)
   return cmask;
 }
 
-static inline void AddInterpolatedVertex(float t, int out, int in, int* numVertices)
+static inline void AddInterpolatedVertex(OutputVertexData** Vertices, float t, int out, int in,
+                                         int* numVertices)
 {
   Vertices[(*numVertices)++]->Lerp(t, Vertices[out], Vertices[in]);
 }
@@ -133,12 +157,12 @@ static inline void AddInterpolatedVertex(float t, int out, int in, int* numVerti
           if (dp < 0)                                                                              \
           {                                                                                        \
             float t = dp / (dp - dpPrev);                                                          \
-            AddInterpolatedVertex(t, idx, idxPrev, &numVertices);                                  \
+            AddInterpolatedVertex(Vertices, t, idx, idxPrev, &numVertices);                                \
           }                                                                                        \
           else                                                                                     \
           {                                                                                        \
             float t = dpPrev / (dpPrev - dp);                                                      \
-            AddInterpolatedVertex(t, idxPrev, idx, &numVertices);                                  \
+            AddInterpolatedVertex(Vertices, t, idxPrev, idx, &numVertices);                                \
           }                                                                                        \
           outlist[outcount++] = numVertices - 1;                                                   \
         }                                                                                          \
@@ -186,8 +210,10 @@ static inline void AddInterpolatedVertex(float t, int out, int in, int* numVerti
     }                                                                                              \
   }
 
-static void ClipTriangle(int* indices, int* numIndices)
+// Returns whether the triangle was clipped (and not clipped away entirely).
+static bool ClipTriangle(OutputVertexData** Vertices, int* indices, int* numIndices)
 {
+  bool clipped = false;
   int mask = 0;
 
   mask |= CalcClipMask(Vertices[0]);
@@ -220,7 +246,7 @@ static void ClipTriangle(int* indices, int* numIndices)
       POLY_CLIP(CLIP_POS_Z_BIT, 0, 0, 0, 1);
       POLY_CLIP(CLIP_NEG_Z_BIT, 0, 0, 1, 1);
 
-      INCSTAT(g_stats.this_frame.num_triangles_clipped);
+      clipped = true;
 
       // transform the poly in inlist into triangles
       indices[0] = inlist[0];
@@ -234,10 +260,12 @@ static void ClipTriangle(int* indices, int* numIndices)
       }
     }
   }
+  return clipped;
 }
 
 static void ClipLine(int* indices)
 {
+  OutputVertexData** const Vertices = s_context.vertices;
   int mask = 0;
   int clip_mask[2] = {0, 0};
 
@@ -275,23 +303,24 @@ static void ClipLine(int* indices)
   if (clip_mask[0])
   {
     indices[0] = numVertices;
-    AddInterpolatedVertex(t0, 0, 1, &numVertices);
+    AddInterpolatedVertex(Vertices, t0, 0, 1, &numVertices);
   }
 
   if (clip_mask[1])
   {
     indices[1] = numVertices;
-    AddInterpolatedVertex(t1, 1, 0, &numVertices);
+    AddInterpolatedVertex(Vertices, t1, 1, 0, &numVertices);
   }
 }
 
-void ProcessTriangle(OutputVertexData* v0, OutputVertexData* v1, OutputVertexData* v2)
+void ProcessTriangle(ClipContext& context, TriangleSink& sink, OutputVertexData* v0,
+                     OutputVertexData* v1, OutputVertexData* v2)
 {
-  INCSTAT(g_stats.this_frame.num_triangles_in);
+  OutputVertexData** const Vertices = context.vertices;
 
   if (IsTriviallyRejected(v0, v1, v2))
   {
-    INCSTAT(g_stats.this_frame.num_triangles_rejected);
+    sink.Rejected();
     // NOTE: The slope used by zfreeze shouldn't be updated if the triangle is
     // trivially rejected during clipping
     return;
@@ -307,8 +336,7 @@ void ProcessTriangle(OutputVertexData* v0, OutputVertexData* v1, OutputVertexDat
       PerspectiveDivide(v0);
       PerspectiveDivide(v1);
       PerspectiveDivide(v2);
-      Rasterizer::UpdateZSlope(v0, v1, v2, bpmem.scissorOffset.x * 2, bpmem.scissorOffset.y * 2);
-      INCSTAT(g_stats.this_frame.num_triangles_culled);
+      sink.Culled(v0, v1, v2);
       return;
     }
   }
@@ -320,8 +348,7 @@ void ProcessTriangle(OutputVertexData* v0, OutputVertexData* v1, OutputVertexDat
       PerspectiveDivide(v0);
       PerspectiveDivide(v2);
       PerspectiveDivide(v1);
-      Rasterizer::UpdateZSlope(v0, v2, v1, bpmem.scissorOffset.x * 2, bpmem.scissorOffset.y * 2);
-      INCSTAT(g_stats.this_frame.num_triangles_culled);
+      sink.Culled(v0, v2, v1);
       return;
     }
   }
@@ -361,8 +388,8 @@ void ProcessTriangle(OutputVertexData* v0, OutputVertexData* v1, OutputVertexDat
       skip_clipping = true;
   }
 
-  if (!skip_clipping)
-    ClipTriangle(indices, &numIndices);
+  if (!skip_clipping && ClipTriangle(Vertices, indices, &numIndices))
+    sink.Clipped();
 
   for (int i = 0; i + 3 <= numIndices; i += 3)
   {
@@ -373,8 +400,7 @@ void ProcessTriangle(OutputVertexData* v0, OutputVertexData* v1, OutputVertexDat
       PerspectiveDivide(Vertices[indices[i + 1]]);
       PerspectiveDivide(Vertices[indices[i + 2]]);
 
-      Rasterizer::DrawTriangleFrontFace(Vertices[indices[i]], Vertices[indices[i + 1]],
-                                        Vertices[indices[i + 2]]);
+      sink.Draw(Vertices[indices[i]], Vertices[indices[i + 1]], Vertices[indices[i + 2]]);
     }
   }
 }
@@ -382,6 +408,35 @@ void ProcessTriangle(OutputVertexData* v0, OutputVertexData* v1, OutputVertexDat
 constexpr std::array<float, 8> LINE_PT_TEX_OFFSETS = {
     0, 1 / 16.f, 1 / 8.f, 1 / 4.f, 1 / 2.f, 1, 1, 1,
 };
+
+namespace
+{
+// Rasterizes triangles right away, on this thread.
+class DrawingSink final : public TriangleSink
+{
+public:
+  void Rejected() override { INCSTAT(g_stats.this_frame.num_triangles_rejected); }
+  void Culled(const OutputVertexData* v0, const OutputVertexData* v1,
+              const OutputVertexData* v2) override
+  {
+    Rasterizer::UpdateZSlope(v0, v1, v2, bpmem.scissorOffset.x * 2, bpmem.scissorOffset.y * 2);
+    INCSTAT(g_stats.this_frame.num_triangles_culled);
+  }
+  void Clipped() override { INCSTAT(g_stats.this_frame.num_triangles_clipped); }
+  void Draw(const OutputVertexData* v0, const OutputVertexData* v1,
+            const OutputVertexData* v2) override
+  {
+    Rasterizer::DrawTriangleFrontFace(v0, v1, v2);
+  }
+};
+}  // namespace
+
+void ProcessTriangle(OutputVertexData* v0, OutputVertexData* v1, OutputVertexData* v2)
+{
+  INCSTAT(g_stats.this_frame.num_triangles_in);
+  DrawingSink sink;
+  ProcessTriangle(s_context, sink, v0, v1, v2);
+}
 
 static void CopyLineVertex(OutputVertexData* dst, const OutputVertexData* src, int px, int py,
                            bool apply_line_offset)
@@ -413,13 +468,14 @@ static void CopyLineVertex(OutputVertexData* dst, const OutputVertexData* src, i
 
 void ProcessLine(OutputVertexData* lineV0, OutputVertexData* lineV1)
 {
+  OutputVertexData** const Vertices = s_context.vertices;
   int indices[4] = {0, 1, SKIP_FLAG, SKIP_FLAG};
 
   Vertices[0] = lineV0;
   Vertices[1] = lineV1;
 
   // point to a valid vertex to store to when clipping
-  Vertices[2] = &ClippedVertices[17];
+  Vertices[2] = &s_context.clipped_vertices[17];
 
   ClipLine(indices);
 

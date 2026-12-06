@@ -39,6 +39,7 @@
 #include "Core/System.h"
 
 #include "VideoBackends/Software/BatchState.h"
+#include "VideoBackends/Software/Clipper.h"
 #include "VideoBackends/Software/NativeVertexFormat.h"
 #include "VideoBackends/Software/SWBoundingBox.h"
 #include "VideoBackends/Software/SWEfbInterface.h"
@@ -252,6 +253,9 @@ static constexpr u64 JOB_RING_SIZE = 8192;
 // end of each batch and before waiting for the workers).
 static constexpr u64 PUBLISH_JOBS = 8;
 static constexpr u64 BATCH_RING_SIZE = 256;
+// Pauses that an idle vertex helper spins for before sleeping: batches often come in quick
+// succession, and waking up a sleeping helper takes longer than transforming a small batch.
+static constexpr int HELPER_SPIN = 16384;
 
 namespace
 {
@@ -508,7 +512,7 @@ void ChunkHelperPool::HelperMain()
   {
     // Wait for a new set of chunks: spin for a while, since another one usually follows quickly.
     u32 gen = m_gen.load(std::memory_order_acquire);
-    for (int spin = 0; gen == seen_gen && spin < 2048; spin++)
+    for (int spin = 0; gen == seen_gen && spin < HELPER_SPIN; spin++)
     {
       SpinPause();
       gen = m_gen.load(std::memory_order_acquire);
@@ -1525,36 +1529,79 @@ static void BuildBlock(RasterContext& ctx, s32 blockX, s32 blockY)
   }
 }
 
+// The slope used for depth: computed for every triangle (even ones that end up rejected by the
+// scissor test, or culled) unless zfreeze is enabled, in which case the last one stays in use.
+static Slope ComputeZSlope(const OutputVertexData* v0, const OutputVertexData* v1,
+                           const OutputVertexData* v2, s32 x_off, s32 y_off)
+{
+  const s32 X1 = iround(16.0f * (v0->screenPosition.x - x_off)) - 9;
+  const s32 Y1 = iround(16.0f * (v0->screenPosition.y - y_off)) - 9;
+  const SlopeContext ctx(v0, v1, v2, (X1 + 0xF) >> 4, (Y1 + 0xF) >> 4, x_off, y_off);
+  return Slope(v0->screenPosition.z, v1->screenPosition.z, v2->screenPosition.z, ctx);
+}
+
 void UpdateZSlope(const OutputVertexData* v0, const OutputVertexData* v1,
                   const OutputVertexData* v2, s32 x_off, s32 y_off)
 {
   if (!bpmem.genMode.zfreeze)
-  {
-    const s32 X1 = iround(16.0f * (v0->screenPosition.x - x_off)) - 9;
-    const s32 Y1 = iround(16.0f * (v0->screenPosition.y - y_off)) - 9;
-    const SlopeContext ctx(v0, v1, v2, (X1 + 0xF) >> 4, (Y1 + 0xF) >> 4, x_off, y_off);
-    ZSlope = Slope(v0->screenPosition.z, v1->screenPosition.z, v2->screenPosition.z, ctx);
-  }
+    ZSlope = ComputeZSlope(v0, v1, v2, x_off, y_off);
 }
 
-static void SetupTriangle(const OutputVertexData* v0, const OutputVertexData* v1,
-                          const OutputVertexData* v2, const BPFunctions::ScissorRect& scissor)
+namespace
 {
-  // The zslope should be updated now, even if the triangle is rejected by the scissor test, as
-  // zfreeze depends on it
-  UpdateZSlope(v0, v1, v2, scissor.x_off, scissor.y_off);
+// 28.4 fixed-point vertex positions of a triangle and its bounding rectangle within a scissor
+// rectangle.
+struct TriangleEdges
+{
+  s32 X1, X2, X3;
+  s32 Y1, Y2, Y3;
+  s32 minx, maxx, miny, maxy;
+};
+}  // namespace
 
+// Returns false if the triangle doesn't cover any of the scissor rectangle.
+static bool ComputeTriangleEdges(const OutputVertexData* v0, const OutputVertexData* v1,
+                                 const OutputVertexData* v2,
+                                 const BPFunctions::ScissorRect& scissor, TriangleEdges& e)
+{
   // adapted from http://devmaster.net/posts/6145/advanced-rasterization
 
   // 28.4 fixed-point coordinates. rounded to nearest and adjusted to match hardware output
   // could also take floor and adjust -8
-  const s32 Y1 = iround(16.0f * (v0->screenPosition.y - scissor.y_off)) - 9;
-  const s32 Y2 = iround(16.0f * (v1->screenPosition.y - scissor.y_off)) - 9;
-  const s32 Y3 = iround(16.0f * (v2->screenPosition.y - scissor.y_off)) - 9;
+  e.Y1 = iround(16.0f * (v0->screenPosition.y - scissor.y_off)) - 9;
+  e.Y2 = iround(16.0f * (v1->screenPosition.y - scissor.y_off)) - 9;
+  e.Y3 = iround(16.0f * (v2->screenPosition.y - scissor.y_off)) - 9;
 
-  const s32 X1 = iround(16.0f * (v0->screenPosition.x - scissor.x_off)) - 9;
-  const s32 X2 = iround(16.0f * (v1->screenPosition.x - scissor.x_off)) - 9;
-  const s32 X3 = iround(16.0f * (v2->screenPosition.x - scissor.x_off)) - 9;
+  e.X1 = iround(16.0f * (v0->screenPosition.x - scissor.x_off)) - 9;
+  e.X2 = iround(16.0f * (v1->screenPosition.x - scissor.x_off)) - 9;
+  e.X3 = iround(16.0f * (v2->screenPosition.x - scissor.x_off)) - 9;
+
+  // Bounding rectangle
+  s32 minx = (std::min(std::min(e.X1, e.X2), e.X3) + 0xF) >> 4;
+  s32 maxx = (std::max(std::max(e.X1, e.X2), e.X3) + 0xF) >> 4;
+  s32 miny = (std::min(std::min(e.Y1, e.Y2), e.Y3) + 0xF) >> 4;
+  s32 maxy = (std::max(std::max(e.Y1, e.Y2), e.Y3) + 0xF) >> 4;
+
+  // scissor
+  ASSERT(scissor.rect.left >= 0);
+  ASSERT(scissor.rect.right <= static_cast<int>(EFB_WIDTH));
+  ASSERT(scissor.rect.top >= 0);
+  ASSERT(scissor.rect.bottom <= static_cast<int>(EFB_HEIGHT));
+
+  e.minx = std::max(minx, scissor.rect.left);
+  e.maxx = std::min(maxx, scissor.rect.right);
+  e.miny = std::max(miny, scissor.rect.top);
+  e.maxy = std::min(maxy, scissor.rect.bottom);
+
+  return e.minx < e.maxx && e.miny < e.maxy;
+}
+
+static void FillTriangleJob(TriangleJob& job, const TriangleEdges& e, const OutputVertexData* v0,
+                            const OutputVertexData* v1, const OutputVertexData* v2,
+                            const BPFunctions::ScissorRect& scissor, const Slope& zslope)
+{
+  const s32 X1 = e.X1, X2 = e.X2, X3 = e.X3;
+  const s32 Y1 = e.Y1, Y2 = e.Y2, Y3 = e.Y3;
 
   // Deltas
   const s32 DX12 = X1 - X2;
@@ -1565,29 +1612,8 @@ static void SetupTriangle(const OutputVertexData* v0, const OutputVertexData* v1
   const s32 DY23 = Y2 - Y3;
   const s32 DY31 = Y3 - Y1;
 
-  // Bounding rectangle
-  s32 minx = (std::min(std::min(X1, X2), X3) + 0xF) >> 4;
-  s32 maxx = (std::max(std::max(X1, X2), X3) + 0xF) >> 4;
-  s32 miny = (std::min(std::min(Y1, Y2), Y3) + 0xF) >> 4;
-  s32 maxy = (std::max(std::max(Y1, Y2), Y3) + 0xF) >> 4;
-
-  // scissor
-  ASSERT(scissor.rect.left >= 0);
-  ASSERT(scissor.rect.right <= static_cast<int>(EFB_WIDTH));
-  ASSERT(scissor.rect.top >= 0);
-  ASSERT(scissor.rect.bottom <= static_cast<int>(EFB_HEIGHT));
-
-  minx = std::max(minx, scissor.rect.left);
-  maxx = std::min(maxx, scissor.rect.right);
-  miny = std::max(miny, scissor.rect.top);
-  maxy = std::min(maxy, scissor.rect.bottom);
-
-  if (minx >= maxx || miny >= maxy)
-    return;
-
-  TriangleJob& job = s_pool.AllocateJob();
   job.type = TriangleJob::Type::Triangle;
-  job.ZSlope = ZSlope;
+  job.ZSlope = zslope;
 
   job.DX12 = DX12;
   job.DX23 = DX23;
@@ -1605,10 +1631,10 @@ static void SetupTriangle(const OutputVertexData* v0, const OutputVertexData* v1
   job.FDY23 = DY23 * 16;
   job.FDY31 = DY31 * 16;
 
-  job.minx = minx;
-  job.maxx = maxx;
-  job.miny = miny;
-  job.maxy = maxy;
+  job.minx = e.minx;
+  job.maxx = e.maxx;
+  job.miny = e.miny;
+  job.maxy = e.maxy;
 
   // Set up the remaining slopes
   const SlopeContext ctx(v0, v1, v2, (X1 + 0xF) >> 4, (Y1 + 0xF) >> 4, scissor.x_off,
@@ -1653,7 +1679,21 @@ static void SetupTriangle(const OutputVertexData* v0, const OutputVertexData* v1
   job.C1 = C1;
   job.C2 = C2;
   job.C3 = C3;
+}
 
+static void SetupTriangle(const OutputVertexData* v0, const OutputVertexData* v1,
+                          const OutputVertexData* v2, const BPFunctions::ScissorRect& scissor)
+{
+  // The zslope should be updated now, even if the triangle is rejected by the scissor test, as
+  // zfreeze depends on it
+  UpdateZSlope(v0, v1, v2, scissor.x_off, scissor.y_off);
+
+  TriangleEdges edges;
+  if (!ComputeTriangleEdges(v0, v1, v2, scissor, edges))
+    return;
+
+  TriangleJob& job = s_pool.AllocateJob();
+  FillTriangleJob(job, edges, v0, v1, v2, scissor, ZSlope);
   s_pool.PublishJob();
 }
 
@@ -1769,5 +1809,138 @@ void DrawTriangleFrontFace(const OutputVertexData* v0, const OutputVertexData* v
 
   for (const auto& scissor : scissors)
     SetupTriangle(v0, v1, v2, scissor);
+}
+
+namespace
+{
+// The triangles that a chunk of a triangle list turned into, set up on a helper thread.
+struct PreparedChunk
+{
+  std::vector<TriangleJob> jobs;
+  u32 rejected = 0;
+  u32 culled = 0;
+  u32 clipped = 0;
+  u32 drawn = 0;
+  // The last value ZSlope was set to while processing the chunk, if any.
+  bool has_zslope = false;
+  Slope zslope;
+};
+
+// Does what ProcessTriangle -> DrawTriangleFrontFace -> SetupTriangle do, but records the jobs
+// and the changes to global state instead.
+class PreparingSink final : public Clipper::TriangleSink
+{
+public:
+  PreparingSink(PreparedChunk& out, const Slope& frozen_zslope, bool zfreeze)
+      : m_out(out), m_frozen_zslope(frozen_zslope), m_zfreeze(zfreeze)
+  {
+  }
+
+  void Rejected() override { m_out.rejected++; }
+
+  void Culled(const OutputVertexData* v0, const OutputVertexData* v1,
+              const OutputVertexData* v2) override
+  {
+    m_out.culled++;
+    SetZSlope(v0, v1, v2, bpmem.scissorOffset.x * 2, bpmem.scissorOffset.y * 2);
+  }
+
+  void Clipped() override { m_out.clipped++; }
+
+  void Draw(const OutputVertexData* v0, const OutputVertexData* v1,
+            const OutputVertexData* v2) override
+  {
+    m_out.drawn++;
+    for (const auto& scissor : scissors)
+    {
+      SetZSlope(v0, v1, v2, scissor.x_off, scissor.y_off);
+      TriangleEdges edges;
+      if (!ComputeTriangleEdges(v0, v1, v2, scissor, edges))
+        continue;
+      FillTriangleJob(m_out.jobs.emplace_back(), edges, v0, v1, v2, scissor,
+                      m_zfreeze ? m_frozen_zslope : m_out.zslope);
+    }
+  }
+
+private:
+  void SetZSlope(const OutputVertexData* v0, const OutputVertexData* v1,
+                 const OutputVertexData* v2, s32 x_off, s32 y_off)
+  {
+    if (m_zfreeze)
+      return;
+    m_out.zslope = ComputeZSlope(v0, v1, v2, x_off, y_off);
+    m_out.has_zslope = true;
+  }
+
+  PreparedChunk& m_out;
+  const Slope& m_frozen_zslope;
+  bool m_zfreeze;
+};
+
+std::vector<PreparedChunk> s_prepared_chunks;
+thread_local std::unique_ptr<Clipper::ClipContext, Clipper::ClipContextDeleter> t_clip_context;
+}  // namespace
+
+void DrawTriangleList(const OutputVertexData* vertices, u32 first_index, const u16* indices,
+                      u32 num_triangles)
+{
+  constexpr u32 TRIANGLES_PER_CHUNK = 16;
+  const u32 num_chunks = (num_triangles + TRIANGLES_PER_CHUNK - 1) / TRIANGLES_PER_CHUNK;
+  if (s_prepared_chunks.size() < num_chunks)
+    s_prepared_chunks.resize(num_chunks);
+
+  // Nothing changes zfreeze, the scissors or bpmem/xfmem until this returns, and ZSlope is only
+  // written below (and only when zfreeze is off, in which case the helpers don't read it).
+  const bool zfreeze = bpmem.genMode.zfreeze;
+  const Slope frozen_zslope = ZSlope;
+
+  const auto prepare_chunk = [&](u32 chunk) {
+    if (!t_clip_context)
+      t_clip_context = Clipper::CreateContext();
+    PreparedChunk& out = s_prepared_chunks[chunk];
+    out.jobs.clear();
+    out.rejected = out.culled = out.clipped = out.drawn = 0;
+    out.has_zslope = false;
+    PreparingSink sink(out, frozen_zslope, zfreeze);
+
+    const u32 first = chunk * TRIANGLES_PER_CHUNK;
+    const u32 last = std::min(first + TRIANGLES_PER_CHUNK, num_triangles);
+    for (u32 t = first; t < last; t++)
+    {
+      // Each triangle gets its own copies of its vertices, which clipping modifies.
+      OutputVertexData v[3];
+      for (int k = 0; k < 3; k++)
+      {
+        std::memcpy(static_cast<void*>(&v[k]), &vertices[indices[3 * t + k] - first_index],
+                    sizeof(OutputVertexData));
+      }
+      Clipper::ProcessTriangle(*t_clip_context, sink, &v[0], &v[1], &v[2]);
+    }
+  };
+  StartChunks(prepare_chunk, num_chunks);
+
+  for (u32 chunk = 0; chunk < num_chunks; chunk++)
+  {
+    WaitForChunk(chunk);
+    const PreparedChunk& out = s_prepared_chunks[chunk];
+    const u32 first = chunk * TRIANGLES_PER_CHUNK;
+    const u32 count = std::min(first + TRIANGLES_PER_CHUNK, num_triangles) - first;
+    ADDSTAT(g_stats.this_frame.num_triangles_in, count);
+    ADDSTAT(g_stats.this_frame.num_triangles_rejected, out.rejected);
+    ADDSTAT(g_stats.this_frame.num_triangles_culled, out.culled);
+    ADDSTAT(g_stats.this_frame.num_triangles_clipped, out.clipped);
+    ADDSTAT(g_stats.this_frame.num_triangles_drawn, out.drawn);
+
+    for (const TriangleJob& prepared : out.jobs)
+    {
+      TriangleJob& job = s_pool.AllocateJob();
+      job = prepared;
+      s_pool.PublishJob();
+    }
+    if (out.has_zslope)
+      ZSlope = out.zslope;
+  }
+
+  FinishChunks();
 }
 }  // namespace Rasterizer
