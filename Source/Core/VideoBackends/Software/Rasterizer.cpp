@@ -256,6 +256,17 @@ static inline s32 NextOwnedRow(s32 y, int band_index, int num_bands)
   return next_band << s_band_shift;
 }
 
+// The rows of a job, for deciding quickly which lanes do any part of it, without dividing by the
+// number of lanes for every lane or reading the job itself.
+struct JobRows
+{
+  s32 first_row;
+  s32 end_row;
+  s32 first_band;
+  // first_band % num_bands, or -1 to use NextOwnedRow (for rows above the EFB)
+  s32 first_owner;
+};
+
 // More lanes balance the load better, but every lane looks at every job.
 static constexpr int LANES_PER_WORKER = 8;
 static constexpr int MAX_LANES = 96;
@@ -376,6 +387,7 @@ private:
   std::vector<std::thread> m_threads;
   int m_num_workers = 0;
   std::unique_ptr<TriangleJob[]> m_jobs;
+  std::unique_ptr<JobRows[]> m_job_rows;  // for each job ring slot
   std::unique_ptr<BatchState[]> m_batches;
   std::unique_ptr<u64[]> m_batch_job_end;  // m_write after the last job of each batch slot
   std::vector<std::unique_ptr<CarrySnapshot>> m_carry;  // per batch slot, allocated when needed
@@ -558,19 +570,45 @@ void ChunkHelperPool::HelperMain()
 static void RasterizeTriangle(RasterContext& ctx, int band_index, int num_bands);
 static void RunJob(RasterContext& ctx, int band_index, int num_bands);
 
-// Whether any part of a job is done by the given lane.
-static bool JobTouchesLane(const TriangleJob& job, int band_index, int num_bands)
+static JobRows GetJobRows(const TriangleJob& job, int num_bands)
 {
+  JobRows rows;
   switch (job.type)
   {
   case TriangleJob::Type::Triangle:
-    return NextOwnedRow(job.miny & ~(BLOCK_SIZE - 1), band_index, num_bands) < job.maxy;
+    rows.first_row = job.miny & ~(BLOCK_SIZE - 1);
+    rows.end_row = job.maxy;
+    break;
   case TriangleJob::Type::Clear:
-    return NextOwnedRow(job.miny, band_index, num_bands) <= job.maxy;
+    rows.first_row = job.miny;
+    rows.end_row = job.maxy < INT32_MAX ? job.maxy + 1 : INT32_MAX;
+    break;
   default:
-    return true;
+    // Every lane.
+    rows.first_row = 0;
+    rows.end_row = INT32_MAX;
+    break;
   }
+  rows.first_band = rows.first_row >> s_band_shift;
+  rows.first_owner = rows.first_row >= 0 && num_bands > 1 ? rows.first_band % num_bands : -1;
+  return rows;
 }
+
+// Whether any part of the job is done by the given lane: whether the first row >= first_row in
+// a band owned by the lane is below end_row.
+static inline bool RowsTouchLane(const JobRows& rows, int band_index, int num_bands)
+{
+  if (rows.first_owner < 0) [[unlikely]]
+    return NextOwnedRow(rows.first_row, band_index, num_bands) < rows.end_row;
+  // How many bands after the first one the next band owned by this lane is.
+  int distance = band_index - rows.first_owner;
+  if (distance < 0)
+    distance += num_bands;
+  const s32 next_row = distance == 0 ? rows.first_row : (rows.first_band + distance)
+                                                            << s_band_shift;
+  return next_row < rows.end_row;
+}
+
 static void MergeThreadCounters(RasterContext& ctx);
 
 void RasterThreadPool::Start(int num_workers)
@@ -580,6 +618,7 @@ void RasterThreadPool::Start(int num_workers)
   const int num_lanes = std::min(num_workers * LANES_PER_WORKER, MAX_LANES);
 
   m_jobs = std::make_unique<TriangleJob[]>(JOB_RING_SIZE);
+  m_job_rows = std::make_unique<JobRows[]>(JOB_RING_SIZE);
   m_batches = std::make_unique<BatchState[]>(BATCH_RING_SIZE);
   m_batch_job_end = std::make_unique<u64[]>(BATCH_RING_SIZE);
   m_carry.clear();
@@ -713,6 +752,7 @@ void RasterThreadPool::PublishJob()
     return;
   }
 
+  m_job_rows[m_write_local % JOB_RING_SIZE] = GetJobRows(job, static_cast<int>(m_lanes.size()));
   m_unmerged.store(true, std::memory_order_relaxed);
   m_write_local++;
   // Idle workers poll m_write, so publish jobs in small groups to keep the GPU thread from
@@ -977,9 +1017,9 @@ void RasterThreadPool::ProcessLane(int lane_index, u64 write)
   u64 read = lane.read.load(std::memory_order_relaxed);
   for (; read < write; read++)
   {
-    const TriangleJob& job = m_jobs[read % JOB_RING_SIZE];
-    if (JobTouchesLane(job, lane_index, num_lanes))
+    if (RowsTouchLane(m_job_rows[read % JOB_RING_SIZE], lane_index, num_lanes))
     {
+      const TriangleJob& job = m_jobs[read % JOB_RING_SIZE];
       if (ctx.batch_id != job.batch_id)
       {
         ctx.tev.SetBatchState(*job.state);
