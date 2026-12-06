@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "Common/CommonTypes.h"
+#include "Common/Inline.h"
 #include "Common/Logging/Log.h"
 
 #include "Core/Config/GraphicsSettings.h"
@@ -53,7 +54,7 @@ static inline void Write24(u32 offset, u32 value)
   std::memcpy(&efb[offset], &value, 3);
 }
 
-static void SetPixelAlphaOnly(const BPMemory& bp, u32 offset, u8 a)
+static DOLPHIN_FORCE_INLINE void SetPixelAlphaOnly(const BPMemory& bp, u32 offset, u8 a)
 {
   switch (bp.zcontrol.pixel_format)
   {
@@ -77,7 +78,7 @@ static void SetPixelAlphaOnly(const BPMemory& bp, u32 offset, u8 a)
   }
 }
 
-static void SetPixelColorOnly(const BPMemory& bp, u32 offset, u8* rgb)
+static DOLPHIN_FORCE_INLINE void SetPixelColorOnly(const BPMemory& bp, u32 offset, u8* rgb)
 {
   switch (bp.zcontrol.pixel_format)
   {
@@ -85,8 +86,8 @@ static void SetPixelColorOnly(const BPMemory& bp, u32 offset, u8* rgb)
   case PixelFormat::Z24:
   {
     u32 src = *(u32*)rgb;
-    const u32 old = Read24(offset);
-    u32 val = old & 0xff000000;
+    // Read24 always returns 0 in the top byte, so no bits of the old value are kept.
+    u32 val = 0;
     val |= src >> 8;
     Write24(offset, val);
   }
@@ -106,8 +107,8 @@ static void SetPixelColorOnly(const BPMemory& bp, u32 offset, u8* rgb)
   {
     // TODO: RGB565_Z16 is not supported correctly yet
     u32 src = *(u32*)rgb;
-    const u32 old = Read24(offset);
-    u32 val = old & 0xff000000;
+    // Read24 always returns 0 in the top byte, so no bits of the old value are kept.
+    u32 val = 0;
     val |= src >> 8;
     Write24(offset, val);
   }
@@ -118,7 +119,7 @@ static void SetPixelColorOnly(const BPMemory& bp, u32 offset, u8* rgb)
   }
 }
 
-static void SetPixelAlphaColor(const BPMemory& bp, u32 offset, u8* color)
+static DOLPHIN_FORCE_INLINE void SetPixelAlphaColor(const BPMemory& bp, u32 offset, u8* color)
 {
   switch (bp.zcontrol.pixel_format)
   {
@@ -126,8 +127,8 @@ static void SetPixelAlphaColor(const BPMemory& bp, u32 offset, u8* color)
   case PixelFormat::Z24:
   {
     u32 src = *(u32*)color;
-    const u32 old = Read24(offset);
-    u32 val = old & 0xff000000;
+    // Read24 always returns 0 in the top byte, so no bits of the old value are kept.
+    u32 val = 0;
     val |= src >> 8;
     Write24(offset, val);
   }
@@ -135,8 +136,8 @@ static void SetPixelAlphaColor(const BPMemory& bp, u32 offset, u8* color)
   case PixelFormat::RGBA6_Z24:
   {
     u32 src = *(u32*)color;
-    const u32 old = Read24(offset);
-    u32 val = old & 0xff000000;
+    // Read24 always returns 0 in the top byte, so no bits of the old value are kept.
+    u32 val = 0;
     val |= (src >> 2) & 0x0000003f;  // alpha
     val |= (src >> 4) & 0x00000fc0;  // blue
     val |= (src >> 6) & 0x0003f000;  // green
@@ -148,8 +149,8 @@ static void SetPixelAlphaColor(const BPMemory& bp, u32 offset, u8* color)
   {
     // TODO: RGB565_Z16 is not supported correctly yet
     u32 src = *(u32*)color;
-    const u32 old = Read24(offset);
-    u32 val = old & 0xff000000;
+    // Read24 always returns 0 in the top byte, so no bits of the old value are kept.
+    u32 val = 0;
     val |= src >> 8;
     Write24(offset, val);
   }
@@ -160,7 +161,7 @@ static void SetPixelAlphaColor(const BPMemory& bp, u32 offset, u8* color)
   }
 }
 
-static u32 GetPixelColor(const BPMemory& bp, u32 offset)
+static DOLPHIN_FORCE_INLINE u32 GetPixelColor(const BPMemory& bp, u32 offset)
 {
   const u32 src = Read24(offset);
 
@@ -186,7 +187,7 @@ static u32 GetPixelColor(const BPMemory& bp, u32 offset)
   }
 }
 
-static void SetPixelDepth(const BPMemory& bp, u32 offset, u32 depth)
+static DOLPHIN_FORCE_INLINE void SetPixelDepth(const BPMemory& bp, u32 offset, u32 depth)
 {
   switch (bp.zcontrol.pixel_format)
   {
@@ -194,8 +195,8 @@ static void SetPixelDepth(const BPMemory& bp, u32 offset, u32 depth)
   case PixelFormat::RGBA6_Z24:
   case PixelFormat::Z24:
   {
-    const u32 old = Read24(offset);
-    u32 val = old & 0xff000000;
+    // Read24 always returns 0 in the top byte, so no bits of the old value are kept.
+    u32 val = 0;
     val |= depth & 0x00ffffff;
     Write24(offset, val);
   }
@@ -203,8 +204,8 @@ static void SetPixelDepth(const BPMemory& bp, u32 offset, u32 depth)
   case PixelFormat::RGB565_Z16:
   {
     // TODO: RGB565_Z16 is not supported correctly yet
-    const u32 old = Read24(offset);
-    u32 val = old & 0xff000000;
+    // Read24 always returns 0 in the top byte, so no bits of the old value are kept.
+    u32 val = 0;
     val |= depth & 0x00ffffff;
     Write24(offset, val);
   }
@@ -215,7 +216,7 @@ static void SetPixelDepth(const BPMemory& bp, u32 offset, u32 depth)
   }
 }
 
-static u32 GetPixelDepth(const BPMemory& bp, u32 offset)
+static DOLPHIN_FORCE_INLINE u32 GetPixelDepth(const BPMemory& bp, u32 offset)
 {
   u32 depth = 0;
 
