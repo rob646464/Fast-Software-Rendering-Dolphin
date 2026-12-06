@@ -364,6 +364,7 @@ private:
   void ProcessLane(int lane_index, u64 write);
   void WakeAnotherIfNeeded(u64 write, int claimed_lane);
   void WaitForWorkers(u64 target);
+  void HelpWithLanes(u64 target);
   void MergeCarryState();
   void WakeSleepers();
   // Makes jobs queued so far visible to the workers.
@@ -757,6 +758,7 @@ void RasterThreadPool::WaitForWorkers(u64 target)
     return;
 
   WakeSleepers();
+  HelpWithLanes(target);
   for (auto& lane : m_lanes)
   {
     for (int spin = 0; lane->read.load(std::memory_order_acquire) < target; spin++)
@@ -774,6 +776,48 @@ void RasterThreadPool::WaitForWorkers(u64 target)
     }
   }
   m_wait_target.store(~u64(0), std::memory_order_relaxed);
+}
+
+// Called by the GPU thread while waiting for the workers: instead of only waiting, process lanes
+// that are behind the target and that no worker has claimed. Lanes have their own contexts, so
+// the results don't depend on which thread processes them.
+void RasterThreadPool::HelpWithLanes(u64 target)
+{
+#if defined(_M_X86_64)
+  // Jobs set the host floating-point state they were queued with; restore the GPU thread's own
+  // afterwards, exception flags included.
+  const u32 saved_csr = _mm_getcsr();
+  const u64 saved_float_control = t_float_control;
+  t_float_control = GetFloatControl();
+
+  const int num_lanes = static_cast<int>(m_lanes.size());
+  bool did_work = true;
+  while (did_work)
+  {
+    did_work = false;
+    for (int i = 0; i < num_lanes; i++)
+    {
+      Lane& lane = *m_lanes[i];
+      if (lane.read.load(std::memory_order_relaxed) >= target ||
+          lane.busy.load(std::memory_order_relaxed) ||
+          lane.busy.exchange(true, std::memory_order_acquire))
+      {
+        continue;
+      }
+      if (lane.read.load(std::memory_order_acquire) < target)
+      {
+        ProcessLane(i, target);
+        did_work = true;
+      }
+      lane.busy.store(false, std::memory_order_release);
+    }
+  }
+
+  _mm_setcsr(saved_csr);
+  t_float_control = saved_float_control;
+#else
+  (void)target;
+#endif
 }
 
 void RasterThreadPool::WaitForIdle()
