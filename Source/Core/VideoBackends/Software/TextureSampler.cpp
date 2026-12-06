@@ -28,6 +28,10 @@
 
 #define XXH_STATIC_LINKING_ONLY
 #include <xxhash.h>
+#if defined(_M_X86_64)
+// Use the fastest XXH3 implementation for this CPU (same hashes).
+#include <xxh_x86dispatch.h>
+#endif
 
 #define ALLOW_MIPMAP 1
 
