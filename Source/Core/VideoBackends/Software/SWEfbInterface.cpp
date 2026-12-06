@@ -20,12 +20,6 @@
 #include "VideoCommon/PerfQueryBase.h"
 #include "VideoCommon/VideoCommon.h"
 
-// BENCH-ONLY instrumentation (not for upstream)
-#include <chrono>
-#include <cstdio>
-#include <cstdlib>
-#include <xxhash.h>
-
 namespace EfbInterface
 {
 static std::array<u8, EFB_WIDTH * EFB_HEIGHT * 6> efb;
@@ -608,23 +602,6 @@ static u32 GetDepth(u16 x, u16 y)
   const BPMemory& bp = bpmem;
   u32 offset = GetDepthOffset(x, y);
   return GetPixelDepth(bp, offset);
-}
-
-// BENCH-ONLY: log a timestamp per copy and (optionally) a hash of the whole EFB.
-void BenchOnCopy(bool is_xfb)
-{
-  static FILE* log = [] {
-    const char* path = std::getenv("DOLPHIN_SWBENCH_LOG");
-    return path ? std::fopen(path, "w") : nullptr;
-  }();
-  static const bool do_hash = std::getenv("DOLPHIN_SWBENCH_HASH") != nullptr;
-  if (!log)
-    return;
-  const auto now = std::chrono::steady_clock::now().time_since_epoch();
-  const long long us = std::chrono::duration_cast<std::chrono::microseconds>(now).count();
-  const unsigned long long h = do_hash ? XXH3_64bits(efb.data(), efb.size()) : 0;
-  std::fprintf(log, "%c %lld %016llx\n", is_xfb ? 'X' : 'E', us, h);
-  std::fflush(log);
 }
 
 u8* GetPixelPointer(u16 x, u16 y, bool depth)

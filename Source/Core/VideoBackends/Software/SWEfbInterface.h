@@ -53,7 +53,6 @@ void SetColor(const BPMemory& bp, u16 x, u16 y, u8* color);
 void SetDepth(const BPMemory& bp, u16 x, u16 y, u32 depth);
 
 u8* GetPixelPointer(u16 x, u16 y, bool depth);
-void BenchOnCopy(bool is_xfb);  // BENCH-ONLY
 
 void EncodeXFB(u8* xfb_in_ram, u32 memory_stride, const MathUtil::Rectangle<int>& source_rect,
                float y_scale, float gamma);

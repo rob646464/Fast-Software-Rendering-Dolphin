@@ -1507,7 +1507,6 @@ void Encode(AbstractStagingTexture* dst, const EFBCopyParams& params, u32 native
 
   // Make sure everything has been drawn before reading the EFB.
   Rasterizer::Sync();
-  EfbInterface::BenchOnCopy(params.copy_format == EFBCopyFormat::XFB);  // BENCH-ONLY
 
   if (params.copy_format == EFBCopyFormat::XFB)
   {
