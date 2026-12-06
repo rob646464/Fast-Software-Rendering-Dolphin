@@ -487,10 +487,55 @@ bool Jit64::Cleanup()
 
   if (m_ppc_state.feature_flags & FEATURE_FLAG_PERFMON)
   {
-    ABI_PushRegistersAndAdjustStack({}, 0);
-    ABI_CallFunctionCCCP(PowerPC::UpdatePerformanceMonitor, js.downcountAmount, js.numLoadStoreInst,
-                         js.numFloatingPointInst, &m_ppc_state);
-    ABI_PopRegistersAndAdjustStack({}, 0);
+    // Same as PowerPC::UpdatePerformanceMonitor(js.downcountAmount, js.numLoadStoreInst,
+    // js.numFloatingPointInst), inline since it runs at the end of every block. Like that call,
+    // this only clobbers volatile registers.
+    const auto add_if_select = [this](X64Reg select, u32 value, int spr, u32 amount) {
+      CMP(32, R(select), Imm32(value));
+      FixupBranch skip = J_CC(CC_NE);
+      ADD(32, PPCSTATE_SPR(spr), Imm32(amount));
+      SetJumpTarget(skip);
+    };
+    MOV(32, R(RSCRATCH), PPCSTATE_SPR(SPR_MMCR0));
+    // PMC1SELECT: 1 = processor cycles
+    MOV(32, R(RSCRATCH2), R(RSCRATCH));
+    SHR(32, R(RSCRATCH2), Imm8(6));
+    AND(32, R(RSCRATCH2), Imm32(0x7f));
+    add_if_select(RSCRATCH2, 1, SPR_PMC1, js.downcountAmount);
+    // PMC2SELECT: 1 = processor cycles, 11 = loads and stores
+    MOV(32, R(RSCRATCH2), R(RSCRATCH));
+    AND(32, R(RSCRATCH2), Imm32(0x3f));
+    add_if_select(RSCRATCH2, 1, SPR_PMC2, js.downcountAmount);
+    add_if_select(RSCRATCH2, 11, SPR_PMC2, js.numLoadStoreInst);
+    MOV(32, R(RSCRATCH_EXTRA), PPCSTATE_SPR(SPR_MMCR1));
+    // PMC3SELECT: 1 = processor cycles, 11 = floating point instructions
+    MOV(32, R(RSCRATCH2), R(RSCRATCH_EXTRA));
+    SHR(32, R(RSCRATCH2), Imm8(27));
+    add_if_select(RSCRATCH2, 1, SPR_PMC3, js.downcountAmount);
+    add_if_select(RSCRATCH2, 11, SPR_PMC3, js.numFloatingPointInst);
+    // PMC4SELECT: 1 = processor cycles
+    MOV(32, R(RSCRATCH2), R(RSCRATCH_EXTRA));
+    SHR(32, R(RSCRATCH2), Imm8(22));
+    AND(32, R(RSCRATCH2), Imm32(0x1f));
+    add_if_select(RSCRATCH2, 1, SPR_PMC4, js.downcountAmount);
+
+    // Raise the exception if PMC1INTCONTROL is set and PMC1 is negative, or if PMCINTCONTROL is
+    // set and any of PMC2-4 is negative.
+    TEST(32, R(RSCRATCH), Imm32(1 << 15));
+    FixupBranch no_pmc1_int = J_CC(CC_Z);
+    TEST(32, PPCSTATE_SPR(SPR_PMC1), Imm32(0x80000000));
+    FixupBranch raise1 = J_CC(CC_NZ);
+    SetJumpTarget(no_pmc1_int);
+    TEST(32, R(RSCRATCH), Imm32(1 << 14));
+    FixupBranch no_pmc_int = J_CC(CC_Z);
+    MOV(32, R(RSCRATCH2), PPCSTATE_SPR(SPR_PMC2));
+    OR(32, R(RSCRATCH2), PPCSTATE_SPR(SPR_PMC3));
+    OR(32, R(RSCRATCH2), PPCSTATE_SPR(SPR_PMC4));
+    FixupBranch no_negative = J_CC(CC_NS);
+    SetJumpTarget(raise1);
+    OR(32, PPCSTATE(Exceptions), Imm32(EXCEPTION_PERFORMANCE_MONITOR));
+    SetJumpTarget(no_pmc_int);
+    SetJumpTarget(no_negative);
     did_something = true;
   }
 
