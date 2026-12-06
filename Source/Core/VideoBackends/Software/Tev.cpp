@@ -32,6 +32,35 @@ static inline s16 Clamp1024(s16 in)
   return std::clamp<s16>(in, -1024, 1023);
 }
 
+// Same as the InputRegType bitfields + combiner formula in Tev::Draw, without the bitfields.
+template <bool is_alpha>
+static inline s16 CombineChannel(s32 a_in, s32 b_in, s32 c_in, s32 d_in, bool sub, u8 lshift,
+                                 u8 rshift, s16 bias, s32 round)
+{
+  const s32 a = a_in & 0xff;
+  const s32 b = b_in & 0xff;
+  const s32 c8 = c_in & 0xff;
+  const s32 d = static_cast<s32>(static_cast<u32>(d_in) << 21) >> 21;
+
+  const s32 c = c8 + (c8 >> 7);
+  s32 temp = a * (256 - c) + (b * c);
+  temp <<= lshift;
+  temp += round;
+  if constexpr (is_alpha)
+  {
+    temp = sub ? (-temp >> 8) : (temp >> 8);
+  }
+  else
+  {
+    temp >>= 8;
+    temp = sub ? -temp : temp;
+  }
+
+  s32 result = ((d + bias) << lshift) + temp;
+  result = result >> rshift;
+  return static_cast<s16>(result);
+}
+
 void Tev::SetRasColor(const BPMemory& bp, RasColorChan colorChan, u32 swaptable)
 {
   switch (colorChan)
@@ -460,6 +489,47 @@ void Tev::Draw()
     default:
       SetRasColor(bp, stage.ras_chan, 0);
       break;
+    }
+
+    if (!stage.color.compare && !stage.alpha.compare)
+    {
+      // Read every input before writing any register (inputs may alias the destinations).
+      const TevColorRef& ca = *stage.color_in[0];
+      const TevColorRef& cb = *stage.color_in[1];
+      const TevColorRef& cc_ = *stage.color_in[2];
+      const TevColorRef& cd = *stage.color_in[3];
+      const s32 in_r[4] = {ca.r, cb.r, cc_.r, cd.r};
+      const s32 in_g[4] = {ca.g, cb.g, cc_.g, cd.g};
+      const s32 in_b[4] = {ca.b, cb.b, cc_.b, cd.b};
+      const s32 in_a[4] = {*stage.alpha_in[0], *stage.alpha_in[1], *stage.alpha_in[2],
+                           *stage.alpha_in[3]};
+
+      const CombinerProgram& cp = stage.color;
+      const s16 b = CombineChannel<false>(in_b[0], in_b[1], in_b[2], in_b[3], cp.sub, cp.lshift,
+                                          cp.rshift, cp.bias, cp.round);
+      const s16 g = CombineChannel<false>(in_g[0], in_g[1], in_g[2], in_g[3], cp.sub, cp.lshift,
+                                          cp.rshift, cp.bias, cp.round);
+      const s16 r = CombineChannel<false>(in_r[0], in_r[1], in_r[2], in_r[3], cp.sub, cp.lshift,
+                                          cp.rshift, cp.bias, cp.round);
+      TevColor& cdest = Reg[cp.dest];
+      if (cp.clamp)
+      {
+        cdest.b = Clamp255(b);
+        cdest.g = Clamp255(g);
+        cdest.r = Clamp255(r);
+      }
+      else
+      {
+        cdest.b = Clamp1024(b);
+        cdest.g = Clamp1024(g);
+        cdest.r = Clamp1024(r);
+      }
+
+      const CombinerProgram& ap = stage.alpha;
+      const s16 a = CombineChannel<true>(in_a[0], in_a[1], in_a[2], in_a[3], ap.sub, ap.lshift,
+                                         ap.rshift, ap.bias, ap.round);
+      Reg[ap.dest].a = ap.clamp ? Clamp255(a) : Clamp1024(a);
+      continue;
     }
 
     // combine inputs
