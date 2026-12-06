@@ -843,7 +843,18 @@ u32 SWEFBInterface::PeekColorInternal(FramebufferManager* framebuffer_manager, u
   // This is called on the CPU thread.
   Rasterizer::WaitForIdle();
 
-  const u32 color = EfbInterface::GetColor(x, y);
+  u32 color = EfbInterface::GetColor(x, y);
+
+  // In RGB565_Z16 mode the EFB is kept with 8 bits per channel (like the hardware backends do),
+  // but the console's EFB holds 5/6/5 bits, so return what reading it would give (as the hardware
+  // backends do, see RGBA8ToRGB565ToRGBA8).
+  if (bpmem.zcontrol.pixel_format == PixelFormat::RGB565_Z16)
+  {
+    const u32 r = Convert5To8(static_cast<u8>(color >> 24) >> 3);
+    const u32 g = Convert6To8(static_cast<u8>(color >> 16) >> 2);
+    const u32 b = Convert5To8(static_cast<u8>(color >> 8) >> 3);
+    color = (r << 24) | (g << 16) | (b << 8) | (color & 0xff);
+  }
 
   // rgba to argb
   u32 value = (color >> 8) | (color & 0xff) << 24;
@@ -856,7 +867,13 @@ u32 SWEFBInterface::PeekDepthInternal(FramebufferManager* framebuffer_manager, u
   // This is called on the CPU thread.
   Rasterizer::WaitForIdle();
 
-  return EfbInterface::GetDepth(x, y);
+  const u32 depth = EfbInterface::GetDepth(x, y);
+  // In RGB565_Z16 mode, peeks return a 16-bit depth in the selected Z16 format. The depth buffer
+  // is kept with 24 bits, as in the hardware backends (fixes lens flares showing through ships in
+  // the Rogue Squadron 3 cutscenes there).
+  if (bpmem.zcontrol.pixel_format == PixelFormat::RGB565_Z16)
+    return CompressZ16(depth, bpmem.zcontrol.zformat);
+  return depth;
 }
 
 }  // namespace SW
