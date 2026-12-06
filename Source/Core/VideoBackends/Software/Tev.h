@@ -244,6 +244,20 @@ class Tev
     std::array<const s16*, 4> alpha_in;
     CombinerProgram color;
     CombinerProgram alpha;
+    // Both combiners as one 4-lane program (lanes: alpha, blue, green, red), for stages where
+    // neither uses compare mode. See CombineStageSIMD.
+    struct alignas(16) Lanes
+    {
+      std::array<u16, 8> lmul;     // 1 << lshift in both 16-bit halves of each 32-bit lane
+      std::array<u16, 8> lmul_lo;  // 1 << lshift in the low 16-bit half
+      std::array<s32, 4> round;
+      std::array<s32, 4> bias;
+      std::array<s32, 4> color_sub;  // all ones in color lanes when the color combiner subtracts
+      std::array<s32, 4> alpha_sub;  // all ones in the alpha lane when the alpha combiner subtracts
+      std::array<s32, 4> rshift;     // all ones in lanes that shift right by 1
+      std::array<s16, 8> lo;         // clamp range (first 4)
+      std::array<s16, 8> hi;
+    } lanes;
   };
   std::array<StageProgram, 16> m_stages{};
 

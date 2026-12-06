@@ -9,6 +9,7 @@
 
 #include "Common/Assert.h"
 #include "Common/CommonTypes.h"
+#include "Common/Intrinsics.h"
 
 #include "Core/System.h"
 
@@ -504,6 +505,73 @@ void Tev::Draw()
       const s32 in_a[4] = {*stage.alpha_in[0], *stage.alpha_in[1], *stage.alpha_in[2],
                            *stage.alpha_in[3]};
 
+#if defined(_M_X86_64)
+      {
+        // CombineChannel for all 4 channels at once, with the same integer results. 32-bit
+        // lanes: alpha, blue, green, red.
+        const StageProgram::Lanes& lanes = stage.lanes;
+        const auto load = [](const auto& array) {
+          return _mm_load_si128(reinterpret_cast<const __m128i*>(array.data()));
+        };
+        const __m128i zero = _mm_setzero_si128();
+        // a and b (low 8 bits) interleaved as 16-bit values
+        const __m128i ab = _mm_and_si128(
+            _mm_setr_epi16(static_cast<s16>(in_a[0]), static_cast<s16>(in_a[1]),
+                           static_cast<s16>(in_b[0]), static_cast<s16>(in_b[1]),
+                           static_cast<s16>(in_g[0]), static_cast<s16>(in_g[1]),
+                           static_cast<s16>(in_r[0]), static_cast<s16>(in_r[1])),
+            _mm_set1_epi16(0xff));
+        // c in the low and d in the high 16 bits of each lane
+        const __m128i c_d =
+            _mm_setr_epi16(static_cast<s16>(in_a[2]), static_cast<s16>(in_a[3]),
+                           static_cast<s16>(in_b[2]), static_cast<s16>(in_b[3]),
+                           static_cast<s16>(in_g[2]), static_cast<s16>(in_g[3]),
+                           static_cast<s16>(in_r[2]), static_cast<s16>(in_r[3]));
+        __m128i c = _mm_and_si128(c_d, _mm_set1_epi32(0xff));
+        // low 11 bits of d, sign-extended
+        const __m128i d = _mm_srai_epi32(_mm_slli_epi32(c_d, 5), 21);
+
+        c = _mm_add_epi32(c, _mm_srli_epi32(c, 7));
+        // a * ((256 - c) << lshift) + b * (c << lshift): every value fits in 16 bits
+        __m128i weights = _mm_or_si128(_mm_sub_epi32(_mm_set1_epi32(256), c), _mm_slli_epi32(c, 16));
+        weights = _mm_mullo_epi16(weights, load(lanes.lmul));
+        __m128i temp = _mm_madd_epi16(ab, weights);
+        temp = _mm_add_epi32(temp, load(lanes.round));
+
+        // color: sub ? -(temp >> 8) : temp >> 8; alpha: sub ? (-temp >> 8) : temp >> 8
+        const __m128i t1 = _mm_srai_epi32(temp, 8);
+        const __m128i t2 = _mm_srai_epi32(_mm_sub_epi32(zero, temp), 8);
+        const __m128i color_sub = load(lanes.color_sub);
+        const __m128i alpha_sub = load(lanes.alpha_sub);
+        const __m128i t =
+            _mm_or_si128(_mm_andnot_si128(_mm_or_si128(color_sub, alpha_sub), t1),
+                         _mm_or_si128(_mm_and_si128(color_sub, _mm_sub_epi32(zero, t1)),
+                                      _mm_and_si128(alpha_sub, t2)));
+
+        // (d + bias) << lshift, which fits in 16 bits
+        __m128i db = _mm_add_epi32(d, load(lanes.bias));
+        db = _mm_mullo_epi16(db, load(lanes.lmul_lo));
+        db = _mm_srai_epi32(_mm_slli_epi32(db, 16), 16);
+
+        __m128i result = _mm_add_epi32(db, t);
+        const __m128i rshift = load(lanes.rshift);
+        result = _mm_or_si128(_mm_andnot_si128(rshift, result),
+                              _mm_and_si128(rshift, _mm_srai_epi32(result, 1)));
+        // truncate to s16, then clamp
+        result = _mm_srai_epi32(_mm_slli_epi32(result, 16), 16);
+        __m128i result16 = _mm_packs_epi32(result, result);
+        result16 = _mm_max_epi16(_mm_min_epi16(result16, load(lanes.hi)), load(lanes.lo));
+        alignas(16) s16 out[8];
+        _mm_store_si128(reinterpret_cast<__m128i*>(out), result16);
+
+        TevColor& cdest = Reg[stage.color.dest];
+        cdest.b = out[1];
+        cdest.g = out[2];
+        cdest.r = out[3];
+        Reg[stage.alpha.dest].a = out[0];
+        continue;
+      }
+#else
       const CombinerProgram& cp = stage.color;
       const s16 b = CombineChannel<false>(in_b[0], in_b[1], in_b[2], in_b[3], cp.sub, cp.lshift,
                                           cp.rshift, cp.bias, cp.round);
@@ -530,6 +598,7 @@ void Tev::Draw()
                                          ap.rshift, ap.bias, ap.round);
       Reg[ap.dest].a = ap.clamp ? Clamp255(a) : Clamp1024(a);
       continue;
+#endif
     }
 
     // combine inputs
@@ -873,6 +942,28 @@ void Tev::BuildStagePrograms()
       stage.alpha.rshift = s_ScaleRShiftLUT[ac.scale];
       stage.alpha.bias = s_BiasLUT[ac.bias];
       stage.alpha.round = (ac.scale == TevScale::Divide2) ? 0 : (ac.op == TevOp::Sub) ? 127 : 128;
+    }
+
+    if (!stage.color.compare && !stage.alpha.compare)
+    {
+      StageProgram::Lanes& lanes = stage.lanes;
+      lanes = {};
+      for (int lane = 0; lane < 4; lane++)
+      {
+        const bool is_alpha = lane == 0;
+        const CombinerProgram& p = is_alpha ? stage.alpha : stage.color;
+        const u16 lmul = static_cast<u16>(1 << p.lshift);
+        lanes.lmul[2 * lane] = lmul;
+        lanes.lmul[2 * lane + 1] = lmul;
+        lanes.lmul_lo[2 * lane] = lmul;
+        lanes.round[lane] = p.round;
+        lanes.bias[lane] = p.bias;
+        lanes.color_sub[lane] = (!is_alpha && p.sub) ? -1 : 0;
+        lanes.alpha_sub[lane] = (is_alpha && p.sub) ? -1 : 0;
+        lanes.rshift[lane] = p.rshift ? -1 : 0;
+        lanes.lo[lane] = p.clamp ? 0 : -1024;
+        lanes.hi[lane] = p.clamp ? 255 : 1023;
+      }
     }
   }
 }
