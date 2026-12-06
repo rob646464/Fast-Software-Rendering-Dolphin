@@ -110,6 +110,8 @@ class Tev
   // color order: ABGR
   Common::EnumMap<TevColor, TevOutput::Color2> Reg;
   std::array<TevColor, 4> KonstantColors;
+  // The initial values of the registers for every pixel of the batch.
+  std::array<TevColor, 4> m_initial_regs;
   TevColor RawTexColor;
   TevColor TexColor;
   TevColor RasColor;
@@ -242,6 +244,12 @@ class Tev
     const s16* konst_alpha;
     std::array<const TevColorRef*, 4> color_in;
     std::array<const s16*, 4> alpha_in;
+    // For each color input: the TevColor it reads from (laid out as a, b, g, r), or the single
+    // value it reads into every channel when the input's bit in color_broadcast is set.
+    std::array<const s16*, 4> color_src;
+    u8 color_broadcast;
+    // The konst color and alpha of this stage, which only change between batches.
+    TevColor konst;
     CombinerProgram color;
     CombinerProgram alpha;
     // Both combiners as one 4-lane program (lanes: alpha, blue, green, red), for stages where

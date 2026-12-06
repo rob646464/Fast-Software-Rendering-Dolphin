@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <cstring>
 
 #include "Common/Assert.h"
@@ -60,6 +61,15 @@ static inline s16 CombineChannel(s32 a_in, s32 b_in, s32 c_in, s32 d_in, bool su
   s32 result = ((d + bias) << lshift) + temp;
   result = result >> rshift;
   return static_cast<s16>(result);
+}
+
+// Writes all four channels of a TevColor with a single store, so that loading the whole TevColor
+// afterwards (see the SIMD combiner in Draw) can be forwarded from that store.
+template <typename Color>
+static inline void StoreColor(Color& dst, u64 a, u64 b, u64 g, u64 r)
+{
+  const u64 value = (a & 0xffff) | ((b & 0xffff) << 16) | ((g & 0xffff) << 32) | (r << 48);
+  std::memcpy(&dst, &value, sizeof(value));
 }
 
 void Tev::SetRasColor(const BPMemory& bp, RasColorChan colorChan, u32 swaptable)
@@ -388,13 +398,8 @@ void Tev::Draw()
   const BPMemory& bp = state.bp;
 
   // initial color values
-  for (int i = 0; i < 4; i++)
-  {
-    Reg[static_cast<TevOutput>(i)].r = state.colors[i][0];
-    Reg[static_cast<TevOutput>(i)].g = state.colors[i][1];
-    Reg[static_cast<TevOutput>(i)].b = state.colors[i][2];
-    Reg[static_cast<TevOutput>(i)].a = state.colors[i][3];
-  }
+  static_assert(sizeof(Reg) == sizeof(m_initial_regs));
+  std::memcpy(Reg.data(), m_initial_regs.data(), sizeof(m_initial_regs));
 
   for (unsigned int stageNum = 0; stageNum < bp.genMode.numindstages; stageNum++)
   {
@@ -462,17 +467,12 @@ void Tev::Draw()
       RawTexColor.b = texel[u32(ColorChannel::Blue)];
       RawTexColor.a = texel[u32(ColorChannel::Alpha)];
 
-      TexColor.r = texel[stage.tex_swap[0]];
-      TexColor.g = texel[stage.tex_swap[1]];
-      TexColor.b = texel[stage.tex_swap[2]];
-      TexColor.a = texel[stage.tex_swap[3]];
+      StoreColor(TexColor, texel[stage.tex_swap[3]], texel[stage.tex_swap[2]],
+                 texel[stage.tex_swap[1]], texel[stage.tex_swap[0]]);
     }
 
     // set konst for this stage
-    StageKonst.r = stage.konst_color->r;
-    StageKonst.g = stage.konst_color->g;
-    StageKonst.b = stage.konst_color->b;
-    StageKonst.a = *stage.konst_alpha;
+    std::memcpy(&StageKonst, &stage.konst, sizeof(StageKonst));
 
     // set color
     switch (stage.ras_chan)
@@ -481,10 +481,8 @@ void Tev::Draw()
     case RasColorChan::Color1:
     {
       const u8* color = Color[stage.ras_chan == RasColorChan::Color0 ? 0 : 1];
-      RasColor.r = color[stage.ras_swap[0]];
-      RasColor.g = color[stage.ras_swap[1]];
-      RasColor.b = color[stage.ras_swap[2]];
-      RasColor.a = color[stage.ras_swap[3]];
+      StoreColor(RasColor, color[stage.ras_swap[3]], color[stage.ras_swap[2]],
+                 color[stage.ras_swap[1]], color[stage.ras_swap[0]]);
       break;
     }
     default:
@@ -495,16 +493,6 @@ void Tev::Draw()
     if (!stage.color.compare && !stage.alpha.compare)
     {
       // Read every input before writing any register (inputs may alias the destinations).
-      const TevColorRef& ca = *stage.color_in[0];
-      const TevColorRef& cb = *stage.color_in[1];
-      const TevColorRef& cc_ = *stage.color_in[2];
-      const TevColorRef& cd = *stage.color_in[3];
-      const s32 in_r[4] = {ca.r, cb.r, cc_.r, cd.r};
-      const s32 in_g[4] = {ca.g, cb.g, cc_.g, cd.g};
-      const s32 in_b[4] = {ca.b, cb.b, cc_.b, cd.b};
-      const s32 in_a[4] = {*stage.alpha_in[0], *stage.alpha_in[1], *stage.alpha_in[2],
-                           *stage.alpha_in[3]};
-
 #if defined(_M_X86_64)
       {
         // CombineChannel for all 4 channels at once, with the same integer results. 32-bit
@@ -514,19 +502,22 @@ void Tev::Draw()
           return _mm_load_si128(reinterpret_cast<const __m128i*>(array.data()));
         };
         const __m128i zero = _mm_setzero_si128();
+        // Input i as 16-bit alpha, blue, green, red values.
+        const auto load_input = [&stage](int i) {
+          const s16* src = stage.color_src[i];
+          const __m128i rgb = ((stage.color_broadcast >> i) & 1) ?
+                                  _mm_set1_epi16(*src) :
+                                  _mm_loadl_epi64(reinterpret_cast<const __m128i*>(src));
+          return _mm_insert_epi16(rgb, *stage.alpha_in[i], 0);
+        };
+        const __m128i in_a = load_input(0);
+        const __m128i in_b = load_input(1);
+        const __m128i in_c = load_input(2);
+        const __m128i in_d = load_input(3);
         // a and b (low 8 bits) interleaved as 16-bit values
-        const __m128i ab = _mm_and_si128(
-            _mm_setr_epi16(static_cast<s16>(in_a[0]), static_cast<s16>(in_a[1]),
-                           static_cast<s16>(in_b[0]), static_cast<s16>(in_b[1]),
-                           static_cast<s16>(in_g[0]), static_cast<s16>(in_g[1]),
-                           static_cast<s16>(in_r[0]), static_cast<s16>(in_r[1])),
-            _mm_set1_epi16(0xff));
+        const __m128i ab = _mm_and_si128(_mm_unpacklo_epi16(in_a, in_b), _mm_set1_epi16(0xff));
         // c in the low and d in the high 16 bits of each lane
-        const __m128i c_d =
-            _mm_setr_epi16(static_cast<s16>(in_a[2]), static_cast<s16>(in_a[3]),
-                           static_cast<s16>(in_b[2]), static_cast<s16>(in_b[3]),
-                           static_cast<s16>(in_g[2]), static_cast<s16>(in_g[3]),
-                           static_cast<s16>(in_r[2]), static_cast<s16>(in_r[3]));
+        const __m128i c_d = _mm_unpacklo_epi16(in_c, in_d);
         __m128i c = _mm_and_si128(c_d, _mm_set1_epi32(0xff));
         // low 11 bits of d, sign-extended
         const __m128i d = _mm_srai_epi32(_mm_slli_epi32(c_d, 5), 21);
@@ -561,6 +552,12 @@ void Tev::Draw()
         result = _mm_srai_epi32(_mm_slli_epi32(result, 16), 16);
         __m128i result16 = _mm_packs_epi32(result, result);
         result16 = _mm_max_epi16(_mm_min_epi16(result16, load(lanes.hi)), load(lanes.lo));
+        if (stage.color.dest == stage.alpha.dest)
+        {
+          // Lanes 0-3 are alpha, blue, green, red, just like TevColor.
+          _mm_storel_epi64(reinterpret_cast<__m128i*>(&Reg[stage.color.dest]), result16);
+          continue;
+        }
         alignas(16) s16 out[8];
         _mm_store_si128(reinterpret_cast<__m128i*>(out), result16);
 
@@ -572,6 +569,16 @@ void Tev::Draw()
         continue;
       }
 #else
+      const TevColorRef& ca = *stage.color_in[0];
+      const TevColorRef& cb = *stage.color_in[1];
+      const TevColorRef& cc_ = *stage.color_in[2];
+      const TevColorRef& cd = *stage.color_in[3];
+      const s32 in_r[4] = {ca.r, cb.r, cc_.r, cd.r};
+      const s32 in_g[4] = {ca.g, cb.g, cc_.g, cd.g};
+      const s32 in_b[4] = {ca.b, cb.b, cc_.b, cd.b};
+      const s32 in_a[4] = {*stage.alpha_in[0], *stage.alpha_in[1], *stage.alpha_in[2],
+                           *stage.alpha_in[3]};
+
       const CombinerProgram& cp = stage.color;
       const s16 b = CombineChannel<false>(in_b[0], in_b[1], in_b[2], in_b[3], cp.sub, cp.lshift,
                                           cp.rshift, cp.bias, cp.round);
@@ -874,6 +881,10 @@ void Tev::SetBatchState(const BatchState& state)
     KonstantColors[i].g = state.kcolors[i][1];
     KonstantColors[i].b = state.kcolors[i][2];
     KonstantColors[i].a = state.kcolors[i][3];
+    m_initial_regs[i].r = state.colors[i][0];
+    m_initial_regs[i].g = state.colors[i][1];
+    m_initial_regs[i].b = state.colors[i][2];
+    m_initial_regs[i].a = state.colors[i][3];
   }
   BuildStagePrograms();
 }
@@ -919,6 +930,30 @@ void Tev::BuildStagePrograms()
                       &m_ColorInputLUT[cc.d]};
     stage.alpha_in = {&m_AlphaInputLUT[ac.a].a, &m_AlphaInputLUT[ac.b].a,
                       &m_AlphaInputLUT[ac.c].a, &m_AlphaInputLUT[ac.d].a};
+    stage.konst = TevColor(*stage.konst_alpha, stage.konst_color->b, stage.konst_color->g,
+                           stage.konst_color->r);
+
+    static_assert(offsetof(TevColor, a) == 0 && offsetof(TevColor, b) == 2 &&
+                  offsetof(TevColor, g) == 4 && offsetof(TevColor, r) == 6 &&
+                  sizeof(TevColor) == 8);
+    stage.color_broadcast = 0;
+    for (int i = 0; i < 4; i++)
+    {
+      const TevColorRef& ref = *stage.color_in[i];
+      if (&ref.r == &ref.g)
+      {
+        stage.color_src[i] = &ref.r;
+        stage.color_broadcast |= 1 << i;
+      }
+      else
+      {
+        // The channels of a TevColor, starting with alpha.
+        const s16* color = reinterpret_cast<const s16*>(reinterpret_cast<const char*>(&ref.r) -
+                                                        offsetof(TevColor, r));
+        ASSERT(&ref.b == color + 1 && &ref.g == color + 2 && &ref.r == color + 3);
+        stage.color_src[i] = color;
+      }
+    }
 
     stage.color.compare = cc.bias == TevBias::Compare;
     stage.color.sub = cc.op == TevOp::Sub;
