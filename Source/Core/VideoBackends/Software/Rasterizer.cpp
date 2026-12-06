@@ -391,7 +391,7 @@ public:
   void Stop();
   bool HasHelpers() const { return !m_threads.empty(); }
 
-  void StartChunks(const std::function<void(u32 chunk)>& func, u32 num_chunks);
+  void StartChunks(ChunkFunc func, const void* context, u32 num_chunks);
   void WaitForChunk(u32 chunk);
   void FinishChunks();
 
@@ -412,7 +412,8 @@ private:
 
   // Written by the GPU thread only between sets of chunks, while no chunk is running (helpers
   // looking for work from the previous set may still read them, but can't claim a chunk).
-  const std::function<void(u32 chunk)>* m_func = nullptr;
+  ChunkFunc m_func = nullptr;
+  const void* m_context = nullptr;
   std::atomic<u32> m_num_chunks{0};
   std::atomic<u64> m_float_control{0};
   // The generation in which each chunk last ran.
@@ -443,7 +444,7 @@ void ChunkHelperPool::Stop()
   m_threads.clear();
 }
 
-void ChunkHelperPool::StartChunks(const std::function<void(u32 chunk)>& func, u32 num_chunks)
+void ChunkHelperPool::StartChunks(ChunkFunc func, const void* context, u32 num_chunks)
 {
   if (num_chunks > m_done_capacity)
   {
@@ -459,7 +460,8 @@ void ChunkHelperPool::StartChunks(const std::function<void(u32 chunk)>& func, u3
   // Switch m_claim to the new generation first, so that no helper can claim a chunk of the
   // previous generation with the new chunk count or function.
   m_claim.store(u64(gen) << 32, std::memory_order_seq_cst);
-  m_func = &func;
+  m_func = func;
+  m_context = context;
   m_num_chunks.store(num_chunks, std::memory_order_relaxed);
   m_float_control.store(GetFloatControl(), std::memory_order_relaxed);
   m_gen.store(gen, std::memory_order_seq_cst);
@@ -480,7 +482,7 @@ bool ChunkHelperPool::RunNextChunk(u32 gen)
       return false;
   } while (!m_claim.compare_exchange_weak(claim, claim + 1, std::memory_order_acq_rel));
 
-  (*m_func)(chunk);
+  m_func(m_context, chunk);
   m_done[chunk].store(gen, std::memory_order_release);
   return true;
 }
@@ -1037,9 +1039,9 @@ bool HasChunkHelpers()
   return s_chunk_helpers.HasHelpers();
 }
 
-void StartChunks(const std::function<void(u32 chunk)>& func, u32 num_chunks)
+void StartChunks(ChunkFunc func, const void* context, u32 num_chunks)
 {
-  s_chunk_helpers.StartChunks(func, num_chunks);
+  s_chunk_helpers.StartChunks(func, context, num_chunks);
 }
 
 void WaitForChunk(u32 chunk)

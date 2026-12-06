@@ -33,8 +33,17 @@ void RunParallel(const std::function<void(int index, int count)>& func);
 // Whether there are helper threads (otherwise, don't bother splitting work into chunks).
 bool HasChunkHelpers();
 // Starts running func(chunk) for every chunk in [0, num_chunks) on the helper threads, which
-// claim chunks in order. func must stay valid until FinishChunks returns.
-void StartChunks(const std::function<void(u32 chunk)>& func, u32 num_chunks);
+// claim chunks in order. func is not copied, so it must stay valid until FinishChunks returns.
+using ChunkFunc = void (*)(const void* context, u32 chunk);
+void StartChunks(ChunkFunc func, const void* context, u32 num_chunks);
+// Same for a callable object such as a lambda. It is taken by lvalue reference so that a temporary
+// (which would be destroyed while the helpers still use it) can't be passed.
+template <typename F>
+void StartChunks(F& func, u32 num_chunks)
+{
+  StartChunks([](const void* context, u32 chunk) { (*static_cast<const F*>(context))(chunk); },
+              &func, num_chunks);
+}
 // Waits until the given chunk has run, running unclaimed chunks on this thread meanwhile.
 void WaitForChunk(u32 chunk);
 // Waits until every chunk has run.
