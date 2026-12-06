@@ -215,9 +215,10 @@ static T ReadNormalized(I value)
 }
 
 template <typename T, typename I>
-static DOLPHIN_FORCE_INLINE void ReadComponents(T* dst, const u8* src, int count, int components,
-                                                bool reverse)
+static DOLPHIN_FORCE_INLINE void ReadComponents(T* dst, const u8* src, int base_component,
+                                                int count, int components, bool reverse)
 {
+  src += base_component * sizeof(I);
   for (int i = 0; i < count; i++)
   {
     I value;
@@ -227,14 +228,14 @@ static DOLPHIN_FORCE_INLINE void ReadComponents(T* dst, const u8* src, int count
 }
 
 template <typename T>
-static void ReadVertexAttribute(T* dst, DataReader src, const AttributeFormat& format,
-                                int base_component, int components, bool reverse)
+static DOLPHIN_FORCE_INLINE void ReadVertexAttribute(T* dst, const DataReader& src,
+                                                     const AttributeFormat& format,
+                                                     int base_component, int components,
+                                                     bool reverse)
 {
   if (format.enable)
   {
-    src.Skip(format.offset);
-    src.Skip(base_component * GetElementSize(format.type));
-    const u8* data = src.GetPointer();
+    const u8* data = src.GetPointer() + format.offset;
 
     const int count = std::max(0, std::min(int(format.components) - base_component, components));
     if (count > 0)
@@ -242,22 +243,22 @@ static void ReadVertexAttribute(T* dst, DataReader src, const AttributeFormat& f
       switch (format.type)
       {
       case ComponentFormat::UByte:
-        ReadComponents<T, u8>(dst, data, count, components, reverse);
+        ReadComponents<T, u8>(dst, data, base_component, count, components, reverse);
         break;
       case ComponentFormat::Byte:
-        ReadComponents<T, s8>(dst, data, count, components, reverse);
+        ReadComponents<T, s8>(dst, data, base_component, count, components, reverse);
         break;
       case ComponentFormat::UShort:
-        ReadComponents<T, u16>(dst, data, count, components, reverse);
+        ReadComponents<T, u16>(dst, data, base_component, count, components, reverse);
         break;
       case ComponentFormat::Short:
-        ReadComponents<T, s16>(dst, data, count, components, reverse);
+        ReadComponents<T, s16>(dst, data, base_component, count, components, reverse);
         break;
       case ComponentFormat::Float:
       case ComponentFormat::InvalidFloat5:
       case ComponentFormat::InvalidFloat6:
       case ComponentFormat::InvalidFloat7:
-        ReadComponents<T, float>(dst, data, count, components, reverse);
+        ReadComponents<T, float>(dst, data, base_component, count, components, reverse);
         break;
       }
 

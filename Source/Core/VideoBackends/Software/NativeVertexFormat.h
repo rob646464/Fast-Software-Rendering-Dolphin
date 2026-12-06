@@ -38,9 +38,10 @@ struct OutputVertexData
   std::array<std::array<u8, 4>, 2> color{};
   std::array<Common::Vec3, 8> texCoords{};
 
+  // mvPosition and normal are only used while transforming the vertex (for lighting and tex
+  // gens), which happens before clipping, so clipped vertices don't need them.
   void Lerp(float t, const OutputVertexData* a, const OutputVertexData* b)
   {
-    mvPosition = Common::Vec3::Lerp(a->mvPosition, b->mvPosition, Common::Vec3{1, 1, 1} * t);
 
 #define LINTERP(T, OUT, IN) (OUT) + ((IN - OUT) * T)
     // We can't use Common::Vec4::Lerp here. If the game uses an oversized depth range, we hit an
@@ -51,11 +52,6 @@ struct OutputVertexData
     projectedPosition.z = LINTERP(t, a->projectedPosition.z, b->projectedPosition.z);
     projectedPosition.w = LINTERP(t, a->projectedPosition.w, b->projectedPosition.w);
 #undef LINTERP
-
-    for (std::size_t i = 0; i < normal.size(); ++i)
-    {
-      normal[i] = Common::Vec3::Lerp(a->normal[i], b->normal[i], Common::Vec3{1, 1, 1} * t);
-    }
 
     for (std::size_t i = 0; i < color[0].size(); ++i)
     {
