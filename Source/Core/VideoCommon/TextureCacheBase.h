@@ -410,6 +410,11 @@ protected:
                                    bool linear_filter, EFBCopyFormat dst_format, bool is_intensity,
                                    float gamma, bool clamp_top, bool clamp_bottom,
                                    const std::array<u32, 3>& filter_coefficients);
+  // Decodes an XFB in RAM (YUYV) to RGBA8 for display, see TexDecoder_DecodeXFB.
+  virtual void DecodeXFB(u8* dst, const u8* src, u32 width, u32 height, u32 stride)
+  {
+    TexDecoder_DecodeXFB(dst, src, width, height, stride);
+  }
 
   alignas(16) u8* m_temp = nullptr;
   size_t m_temp_size = 0;
