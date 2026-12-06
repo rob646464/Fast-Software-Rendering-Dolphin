@@ -526,15 +526,17 @@ void SetDepth(const BPMemory& bp, u16 x, u16 y, u32 depth)
     SetPixelDepth(bp, GetDepthOffset(x, y), depth);
 }
 
-static u32 GetColor(u16 x, u16 y)
+static DOLPHIN_FORCE_INLINE u32 GetColor(u16 x, u16 y)
 {
   const BPMemory& bp = bpmem;
   u32 offset = GetColorOffset(x, y);
   return GetPixelColor(bp, offset);
 }
 
-static u32 VerticalFilter(const std::array<u32, 3>& colors,
-                          const std::array<u8, 7>& filterCoefficients, bool disable_copy_filter)
+// weights: the filter coefficients that apply to the pixel above, the pixel itself and the pixel
+// below (see GetVerticalFilterWeights).
+static DOLPHIN_FORCE_INLINE u32 VerticalFilter(const std::array<u32, 3>& colors,
+                                               const std::array<int, 3>& weights)
 {
   u8 in_colors[3][4];
   std::memcpy(&in_colors, colors.data(), sizeof(in_colors));
@@ -543,33 +545,10 @@ static u32 VerticalFilter(const std::array<u32, 3>& colors,
   u8 out_color[4];
   out_color[ALP_C] = 0;
 
-  // All Coefficients should sum to 64, otherwise the total brightness will change, which many games
-  // do on purpose to implement a brightness filter across the whole copy.
   for (int i = BLU_C; i <= RED_C; i++)
   {
-    // TODO: implement support for multisampling.
-    // In non-multisampling mode:
-    //   * Coefficients 2, 3 and 4 sample from the current pixel.
-    //   * Coefficients 0 and 1 sample from the pixel above this one
-    //   * Coefficients 5 and 6 sample from the pixel below this one
-    //
-    // We normally don't implement enhancements in the software renderer.
-    // However, disabling the copy filter is useful for debugging.
-    int sum;
-    if (disable_copy_filter)
-    {
-      sum =
-          in_colors[1][i] * (filterCoefficients[0] + filterCoefficients[1] + filterCoefficients[2] +
-                             filterCoefficients[3] + filterCoefficients[4] + filterCoefficients[5] +
-                             filterCoefficients[6]);
-    }
-    else
-    {
-      sum = in_colors[0][i] * (filterCoefficients[0] + filterCoefficients[1]) +
-            in_colors[1][i] *
-                (filterCoefficients[2] + filterCoefficients[3] + filterCoefficients[4]) +
-            in_colors[2][i] * (filterCoefficients[5] + filterCoefficients[6]);
-    }
+    const int sum =
+        in_colors[0][i] * weights[0] + in_colors[1][i] * weights[1] + in_colors[2][i] * weights[2];
 
     // TODO: this clamping behavior appears to be correct, but isn't confirmed on hardware.
     out_color[i] = std::min(255, sum >> 6);  // clamp larger values to 255
@@ -578,6 +557,33 @@ static u32 VerticalFilter(const std::array<u32, 3>& colors,
   u32 out_color32;
   std::memcpy(&out_color32, out_color, sizeof(out_color32));
   return out_color32;
+}
+
+// All Coefficients should sum to 64, otherwise the total brightness will change, which many games
+// do on purpose to implement a brightness filter across the whole copy.
+static std::array<int, 3> GetVerticalFilterWeights(const std::array<u8, 7>& filterCoefficients,
+                                                   bool disable_copy_filter)
+{
+  // TODO: implement support for multisampling.
+  // In non-multisampling mode:
+  //   * Coefficients 2, 3 and 4 sample from the current pixel.
+  //   * Coefficients 0 and 1 sample from the pixel above this one
+  //   * Coefficients 5 and 6 sample from the pixel below this one
+  //
+  // We normally don't implement enhancements in the software renderer.
+  // However, disabling the copy filter is useful for debugging: then every coefficient applies to
+  // the current pixel.
+  if (disable_copy_filter)
+  {
+    return {0,
+            filterCoefficients[0] + filterCoefficients[1] + filterCoefficients[2] +
+                filterCoefficients[3] + filterCoefficients[4] + filterCoefficients[5] +
+                filterCoefficients[6],
+            0};
+  }
+  return {filterCoefficients[0] + filterCoefficients[1],
+          filterCoefficients[2] + filterCoefficients[3] + filterCoefficients[4],
+          filterCoefficients[5] + filterCoefficients[6]};
 }
 
 // Gamma correction of each 8-bit channel value
@@ -594,7 +600,7 @@ static GammaTable MakeGammaTable(const float gamma_rcp)
   return table;
 }
 
-static u32 GammaCorrection(u32 color, const GammaTable& gamma_table)
+static DOLPHIN_FORCE_INLINE u32 GammaCorrection(u32 color, const GammaTable& gamma_table)
 {
   u8 in_colors[4];
   std::memcpy(&in_colors, &color, sizeof(in_colors));
@@ -609,7 +615,7 @@ static u32 GammaCorrection(u32 color, const GammaTable& gamma_table)
 }
 
 // For internal used only, return a non-normalized value, which saves work later.
-static yuv444 ConvertColorToYUV(u32 color)
+static DOLPHIN_FORCE_INLINE yuv444 ConvertColorToYUV(u32 color)
 {
   const u8 red = static_cast<u8>(color >> 24);
   const u8 green = static_cast<u8>(color >> 16);
@@ -657,8 +663,8 @@ void EncodeXFB(u8* xfb_in_ram, u32 memory_stride, const MathUtil::Rectangle<int>
   const bool clamp_bottom = bp.triggerEFBCopy.clamp_bottom;
   const float gamma_rcp = 1.0f / gamma;
   const GammaTable gamma_table = MakeGammaTable(gamma_rcp);
-  const auto filter_coefficients = bp.copyfilter.GetCoefficients();
-  const bool disable_copy_filter = Config::Get(Config::GFX_ENHANCE_DISABLE_COPY_FILTER);
+  const std::array<int, 3> filter_weights = GetVerticalFilterWeights(
+      bp.copyfilter.GetCoefficients(), Config::Get(Config::GFX_ENHANCE_DISABLE_COPY_FILTER));
 
   // this assumes copies will always start on an even (YU) pixel and the
   // copy always has an even width, which might not be true.
@@ -699,7 +705,7 @@ void EncodeXFB(u8* xfb_in_ram, u32 memory_stride, const MathUtil::Rectangle<int>
         std::array<u32, 3> colors = {{GetColor(x, y_prev), GetColor(x, y), GetColor(x, y_next)}};
 
         // Vertical Filter (Multisampling resolve, deflicker, brightness)
-        u32 filtered = VerticalFilter(colors, filter_coefficients, disable_copy_filter);
+        u32 filtered = VerticalFilter(colors, filter_weights);
 
         // Gamma correction happens here.
         filtered = GammaCorrection(filtered, gamma_table);

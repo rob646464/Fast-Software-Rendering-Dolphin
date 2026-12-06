@@ -881,10 +881,6 @@ void Tev::CopyCarryStateFrom(const Tev& other)
   std::memcpy(Position, other.Position, sizeof(Position));
   std::memcpy(Color, other.Color, sizeof(Color));
   std::memcpy(Uv, other.Uv, sizeof(Uv));
-  std::memcpy(IndirectLod, other.IndirectLod, sizeof(IndirectLod));
-  std::memcpy(IndirectLinear, other.IndirectLinear, sizeof(IndirectLinear));
-  std::memcpy(TextureLod, other.TextureLod, sizeof(TextureLod));
-  std::memcpy(TextureLinear, other.TextureLinear, sizeof(TextureLinear));
 }
 
 void Tev::SetBatchState(const BatchState& state)

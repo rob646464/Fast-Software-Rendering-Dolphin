@@ -200,6 +200,16 @@ struct CarrySnapshot
 // Per-thread rasterization state
 struct RasterContext
 {
+  RasterContext()
+  {
+    tev.IndirectLod = rasterBlock.IndirectLod;
+    tev.IndirectLinear = rasterBlock.IndirectLinear;
+    tev.TextureLod = rasterBlock.TextureLod;
+    tev.TextureLinear = rasterBlock.TextureLinear;
+  }
+  RasterContext(const RasterContext&) = delete;
+  RasterContext& operator=(const RasterContext&) = delete;
+
   Tev tev;
   RasterBlock rasterBlock;
   const TriangleJob* job = nullptr;
@@ -1520,18 +1530,7 @@ static void Draw(RasterContext& ctx, s32 x, s32 y, s32 xi, s32 yi)
     tev.Uv[i].t = (s32)(pixel.Uv[i][1] * 128);
   }
 
-  for (unsigned int i = 0; i < bp.genMode.numindstages; i++)
-  {
-    tev.IndirectLod[i] = rasterBlock.IndirectLod[i];
-    tev.IndirectLinear[i] = rasterBlock.IndirectLinear[i];
-  }
-
-  for (unsigned int i = 0; i <= bp.genMode.numtevstages; i++)
-  {
-    tev.TextureLod[i] = rasterBlock.TextureLod[i];
-    tev.TextureLinear[i] = rasterBlock.TextureLinear[i];
-  }
-
+  // The Tev reads the LODs straight from rasterBlock (see RasterContext).
   tev.Draw();
 }
 

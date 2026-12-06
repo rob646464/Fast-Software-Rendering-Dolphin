@@ -301,10 +301,12 @@ public:
   s32 Position[3]{};
   u8 Color[2][4]{};  // must be RGBA for correct swap table ordering
   TextureCoordinateType Uv[8]{};
-  s32 IndirectLod[4]{};
-  bool IndirectLinear[4]{};
-  s32 TextureLod[16]{};
-  bool TextureLinear[16]{};
+  // The LODs of the current 2x2 block, owned by the rasterizer (RasterBlock), which sets them for
+  // every stage that a pixel samples before calling Draw.
+  const s32* IndirectLod = nullptr;
+  const bool* IndirectLinear = nullptr;
+  const s32* TextureLod = nullptr;
+  const bool* TextureLinear = nullptr;
 
   enum
   {
