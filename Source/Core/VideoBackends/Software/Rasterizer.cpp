@@ -1382,6 +1382,26 @@ static void Draw(RasterContext& ctx, s32 x, s32 y, s32 xi, s32 yi)
   // (All slopes except ZSlope are created from the same context as WSlope)
   const float dx = job.WSlope.GetDX(x);
   const float dy = job.WSlope.GetDY(y);
+#if defined(_M_X86_64)
+  const __m128 vdx = _mm_set1_ps(dx);
+  const __m128 vdy = _mm_set1_ps(dy);
+  for (unsigned int i = 0; i < bp.genMode.numcolchans; i++)
+  {
+    // Same as the scalar loop below, including NaN (which ends up as 0 either way).
+    const Slope* s = job.ColorSlopes[i];
+    const __m128 f0 = _mm_setr_ps(s[0].f0, s[1].f0, s[2].f0, s[3].f0);
+    const __m128 dfdx = _mm_setr_ps(s[0].dfdx, s[1].dfdx, s[2].dfdx, s[3].dfdx);
+    const __m128 dfdy = _mm_setr_ps(s[0].dfdy, s[1].dfdy, s[2].dfdy, s[3].dfdy);
+    __m128 color = _mm_add_ps(_mm_add_ps(f0, _mm_mul_ps(dfdx, vdx)), _mm_mul_ps(dfdy, vdy));
+    color = _mm_max_ps(_mm_setzero_ps(), _mm_min_ps(_mm_set1_ps(255.0f), color));
+    __m128i bytes = _mm_cvttps_epi32(color);
+    bytes = _mm_packs_epi32(bytes, bytes);
+    bytes = _mm_packus_epi16(bytes, bytes);
+    const u32 packed = static_cast<u32>(_mm_cvtsi128_si32(bytes));
+    std::memcpy(tev.Color[i], &packed, sizeof(packed));
+  }
+  if constexpr (false)
+#endif
   for (unsigned int i = 0; i < bp.genMode.numcolchans; i++)
   {
     for (int comp = 0; comp < 4; comp++)
@@ -1475,6 +1495,49 @@ static void BuildBlock(RasterContext& ctx, s32 blockX, s32 blockY)
   const BPMemory& bp = job.state->bp;
   const unsigned int num_texgens = bp.genMode.numtexgens;
 
+#if defined(_M_X86_64)
+  // The same float operations as the scalar code below, done for the 4 pixels of the block at
+  // once. Lanes are pixels (0,0), (1,0), (0,1), (1,1).
+  {
+    const Slope& w_slope = job.WSlope;
+    const s32 rx = blockX - w_slope.x0;
+    const s32 ry = blockY - w_slope.y0;
+    const __m128 dx = _mm_add_ps(_mm_set1_ps(w_slope.xOff),
+                                 _mm_cvtepi32_ps(_mm_setr_epi32(rx, rx + 1, rx, rx + 1)));
+    const __m128 dy = _mm_add_ps(_mm_set1_ps(w_slope.yOff),
+                                 _mm_cvtepi32_ps(_mm_setr_epi32(ry, ry, ry + 1, ry + 1)));
+    const auto value_at = [&](const Slope& slope) {
+      return _mm_add_ps(_mm_add_ps(_mm_set1_ps(slope.f0), _mm_mul_ps(_mm_set1_ps(slope.dfdx), dx)),
+                        _mm_mul_ps(_mm_set1_ps(slope.dfdy), dy));
+    };
+
+    const __m128 inv_w = _mm_div_ps(_mm_set1_ps(1.0f), value_at(w_slope));
+    alignas(16) float lanes[4];
+    _mm_store_ps(lanes, inv_w);
+    rasterBlock.Pixel[0][0].InvW = lanes[0];
+    rasterBlock.Pixel[1][0].InvW = lanes[1];
+    rasterBlock.Pixel[0][1].InvW = lanes[2];
+    rasterBlock.Pixel[1][1].InvW = lanes[3];
+
+    for (unsigned int i = 0; i < num_texgens; i++)
+    {
+      const __m128 q = _mm_mul_ps(value_at(job.TexSlopes[i][2]), inv_w);
+      const __m128 nonzero = _mm_cmpneq_ps(q, _mm_setzero_ps());
+      const __m128 projection = _mm_or_ps(_mm_and_ps(nonzero, _mm_div_ps(inv_w, q)),
+                                          _mm_andnot_ps(nonzero, inv_w));
+      const __m128 u = _mm_mul_ps(value_at(job.TexSlopes[i][0]), projection);
+      const __m128 v = _mm_mul_ps(value_at(job.TexSlopes[i][1]), projection);
+      // (u0 v0 u1 v1) and (u2 v2 u3 v3)
+      const __m128 uv01 = _mm_unpacklo_ps(u, v);
+      const __m128 uv23 = _mm_unpackhi_ps(u, v);
+      _mm_storel_pi(reinterpret_cast<__m64*>(rasterBlock.Pixel[0][0].Uv[i]), uv01);
+      _mm_storeh_pi(reinterpret_cast<__m64*>(rasterBlock.Pixel[1][0].Uv[i]), uv01);
+      _mm_storel_pi(reinterpret_cast<__m64*>(rasterBlock.Pixel[0][1].Uv[i]), uv23);
+      _mm_storeh_pi(reinterpret_cast<__m64*>(rasterBlock.Pixel[1][1].Uv[i]), uv23);
+    }
+  }
+  if constexpr (false)
+#endif
   for (s32 yi = 0; yi < BLOCK_SIZE; yi++)
   {
     for (s32 xi = 0; xi < BLOCK_SIZE; xi++)

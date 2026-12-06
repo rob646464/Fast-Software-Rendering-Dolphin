@@ -13,6 +13,7 @@
 #include <span>
 
 #include "Common/CommonTypes.h"
+#include "Common/Inline.h"
 #include "Common/Intrinsics.h"
 #include "Common/MsgHandler.h"
 #include "Common/SpanUtils.h"
@@ -32,7 +33,7 @@
 
 namespace TextureSampler
 {
-static inline void WrapCoord(int* coordp, WrapMode wrap_mode, int image_size)
+static DOLPHIN_FORCE_INLINE void WrapCoord(int* coordp, WrapMode wrap_mode, int image_size)
 {
   int coord = *coordp;
   switch (wrap_mode)
