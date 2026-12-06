@@ -214,7 +214,19 @@ static T ReadNormalized(I value)
   return casted;
 }
 
-template <typename T, bool swap = false>
+template <typename T, typename I>
+static DOLPHIN_FORCE_INLINE void ReadComponents(T* dst, const u8* src, int count, int components,
+                                                bool reverse)
+{
+  for (int i = 0; i < count; i++)
+  {
+    I value;
+    std::memcpy(&value, src + i * sizeof(I), sizeof(I));
+    dst[reverse ? components - i - 1 : i] = ReadNormalized<T, I>(value);
+  }
+}
+
+template <typename T>
 static void ReadVertexAttribute(T* dst, DataReader src, const AttributeFormat& format,
                                 int base_component, int components, bool reverse)
 {
@@ -222,37 +234,37 @@ static void ReadVertexAttribute(T* dst, DataReader src, const AttributeFormat& f
   {
     src.Skip(format.offset);
     src.Skip(base_component * GetElementSize(format.type));
+    const u8* data = src.GetPointer();
 
-    int i;
-    for (i = 0; i < std::min(format.components - base_component, components); i++)
+    const int count = std::max(0, std::min(int(format.components) - base_component, components));
+    if (count > 0)
     {
-      int i_dst = reverse ? components - i - 1 : i;
       switch (format.type)
       {
       case ComponentFormat::UByte:
-        dst[i_dst] = ReadNormalized<T, u8>(src.Read<u8, swap>());
+        ReadComponents<T, u8>(dst, data, count, components, reverse);
         break;
       case ComponentFormat::Byte:
-        dst[i_dst] = ReadNormalized<T, s8>(src.Read<s8, swap>());
+        ReadComponents<T, s8>(dst, data, count, components, reverse);
         break;
       case ComponentFormat::UShort:
-        dst[i_dst] = ReadNormalized<T, u16>(src.Read<u16, swap>());
+        ReadComponents<T, u16>(dst, data, count, components, reverse);
         break;
       case ComponentFormat::Short:
-        dst[i_dst] = ReadNormalized<T, s16>(src.Read<s16, swap>());
+        ReadComponents<T, s16>(dst, data, count, components, reverse);
         break;
       case ComponentFormat::Float:
       case ComponentFormat::InvalidFloat5:
       case ComponentFormat::InvalidFloat6:
       case ComponentFormat::InvalidFloat7:
-        dst[i_dst] = ReadNormalized<T, float>(src.Read<float, swap>());
+        ReadComponents<T, float>(dst, data, count, components, reverse);
         break;
       }
 
       ASSERT_MSG(VIDEO, !format.integer || (format.type < ComponentFormat::Float),
                  "only non-float values are allowed to be streamed as integer");
     }
-    for (; i < components; i++)
+    for (int i = count; i < components; i++)
     {
       int i_dst = reverse ? components - i - 1 : i;
       dst[i_dst] = i == 3;
@@ -303,29 +315,27 @@ void SWVertexLoader::ParseVertex(InputVertexData& vertex, const PortableVertexDe
   {
     ReadVertexAttribute<float>(&vertex.normal[i].x, src, vdec.normals[i], 0, 3, false);
   }
-  if (!vdec.normals[0].enable)
+  if (!vdec.normals[0].enable || !vdec.normals[1].enable || !vdec.normals[2].enable)
   {
-    auto& system = Core::System::GetInstance();
-    auto& vertex_shader_manager = system.GetVertexShaderManager();
-    vertex.normal[0].x = vertex_shader_manager.constants.cached_normal[0];
-    vertex.normal[0].y = vertex_shader_manager.constants.cached_normal[1];
-    vertex.normal[0].z = vertex_shader_manager.constants.cached_normal[2];
-  }
-  if (!vdec.normals[1].enable)
-  {
-    auto& system = Core::System::GetInstance();
-    auto& vertex_shader_manager = system.GetVertexShaderManager();
-    vertex.normal[1].x = vertex_shader_manager.constants.cached_tangent[0];
-    vertex.normal[1].y = vertex_shader_manager.constants.cached_tangent[1];
-    vertex.normal[1].z = vertex_shader_manager.constants.cached_tangent[2];
-  }
-  if (!vdec.normals[2].enable)
-  {
-    auto& system = Core::System::GetInstance();
-    auto& vertex_shader_manager = system.GetVertexShaderManager();
-    vertex.normal[2].x = vertex_shader_manager.constants.cached_binormal[0];
-    vertex.normal[2].y = vertex_shader_manager.constants.cached_binormal[1];
-    vertex.normal[2].z = vertex_shader_manager.constants.cached_binormal[2];
+    const auto& constants = Core::System::GetInstance().GetVertexShaderManager().constants;
+    if (!vdec.normals[0].enable)
+    {
+      vertex.normal[0].x = constants.cached_normal[0];
+      vertex.normal[0].y = constants.cached_normal[1];
+      vertex.normal[0].z = constants.cached_normal[2];
+    }
+    if (!vdec.normals[1].enable)
+    {
+      vertex.normal[1].x = constants.cached_tangent[0];
+      vertex.normal[1].y = constants.cached_tangent[1];
+      vertex.normal[1].z = constants.cached_tangent[2];
+    }
+    if (!vdec.normals[2].enable)
+    {
+      vertex.normal[2].x = constants.cached_binormal[0];
+      vertex.normal[2].y = constants.cached_binormal[1];
+      vertex.normal[2].z = constants.cached_binormal[2];
+    }
   }
 
   ParseColorAttributes(&vertex, src, vdec);
