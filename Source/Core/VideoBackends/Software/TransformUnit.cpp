@@ -261,15 +261,27 @@ static float CalculateLightAttn(const LightPointer* light, Vec3* _ldir, const Ve
   return attn;
 }
 
-static void LightColor(const Vec3& pos, const Vec3& normal, u8 lightNum, const LitChannel& chan,
+// The direction and attenuation terms of a light for a vertex, which only depend on the channel's
+// attenuation and diffuse functions (so the color and alpha channels can share them).
+struct LightTerms
+{
+  float attn;
+  float difAttn;
+};
+
+static LightTerms CalculateLightTerms(const Vec3& pos, const Vec3& normal, const LightPointer* light,
+                                      const LitChannel& chan)
+{
+  Vec3 ldir = light->pos - pos;
+  const float attn = CalculateLightAttn(light, &ldir, normal, chan);
+  return {attn, ldir.Dot(normal)};
+}
+
+static void LightColor(const LightTerms& terms, const LightPointer* light, const LitChannel& chan,
                        Vec3& lightCol)
 {
-  const LightPointer* light = (const LightPointer*)&xfmem.lights[lightNum];
-
-  Vec3 ldir = light->pos - pos;
-  float attn = CalculateLightAttn(light, &ldir, normal, chan);
-
-  float difAttn = ldir.Dot(normal);
+  const float attn = terms.attn;
+  float difAttn = terms.difAttn;
   switch (chan.diffusefunc)
   {
   case DiffuseFunc::None:
@@ -287,15 +299,11 @@ static void LightColor(const Vec3& pos, const Vec3& normal, u8 lightNum, const L
   }
 }
 
-static void LightAlpha(const Vec3& pos, const Vec3& normal, u8 lightNum, const LitChannel& chan,
+static void LightAlpha(const LightTerms& terms, const LightPointer* light, const LitChannel& chan,
                        float& lightCol)
 {
-  const LightPointer* light = (const LightPointer*)&xfmem.lights[lightNum];
-
-  Vec3 ldir = light->pos - pos;
-  float attn = CalculateLightAttn(light, &ldir, normal, chan);
-
-  float difAttn = ldir.Dot(normal);
+  const float attn = terms.attn;
+  float difAttn = terms.difAttn;
   switch (chan.diffusefunc)
   {
   case DiffuseFunc::None:
@@ -313,6 +321,11 @@ static void LightAlpha(const Vec3& pos, const Vec3& normal, u8 lightNum, const L
   }
 }
 
+static const LightPointer* GetLight(int lightNum)
+{
+  return reinterpret_cast<const LightPointer*>(&xfmem.lights[lightNum]);
+}
+
 void TransformColor(const InputVertexData* src, OutputVertexData* dst)
 {
   for (u32 chan = 0; chan < NUM_XF_COLOR_CHANNELS; chan++)
@@ -320,6 +333,10 @@ void TransformColor(const InputVertexData* src, OutputVertexData* dst)
     // abgr
     std::array<u8, 4> matcolor;
     std::array<u8, 4> chancolor;
+
+    // Light terms computed for the color channel that the alpha channel can reuse.
+    std::array<LightTerms, 8> terms;
+    bool shared_terms = false;
 
     // color
     const LitChannel& colorchan = xfmem.color[chan];
@@ -345,11 +362,21 @@ void TransformColor(const InputVertexData* src, OutputVertexData* dst)
         lightCol.z = ambColor[3];
       }
 
-      u8 mask = colorchan.GetFullLightMask();
+      const u8 mask = colorchan.GetFullLightMask();
+      // The alpha channel's lights use the same terms when its functions are the same; they are
+      // computed once here (see below).
+      shared_terms = xfmem.alpha[chan].enablelighting &&
+                     xfmem.alpha[chan].attnfunc == colorchan.attnfunc &&
+                     xfmem.alpha[chan].diffusefunc == colorchan.diffusefunc;
+      const u8 alpha_mask = shared_terms ? xfmem.alpha[chan].GetFullLightMask() : 0;
       for (int i = 0; i < 8; ++i)
       {
-        if (mask & (1 << i))
-          LightColor(dst->mvPosition, dst->normal[0], i, colorchan, lightCol);
+        if ((mask | alpha_mask) & (1 << i))
+        {
+          terms[i] = CalculateLightTerms(dst->mvPosition, dst->normal[0], GetLight(i), colorchan);
+          if (mask & (1 << i))
+            LightColor(terms[i], GetLight(i), colorchan, lightCol);
+        }
       }
 
       int light_x = std::clamp(static_cast<int>(lightCol.x), 0, 255);
@@ -379,11 +406,16 @@ void TransformColor(const InputVertexData* src, OutputVertexData* dst)
       else
         lightCol = static_cast<float>(xfmem.ambColor[chan] & 0xff);
 
-      u8 mask = alphachan.GetFullLightMask();
+      const u8 mask = alphachan.GetFullLightMask();
       for (int i = 0; i < 8; ++i)
       {
         if (mask & (1 << i))
-          LightAlpha(dst->mvPosition, dst->normal[0], i, alphachan, lightCol);
+        {
+          const LightTerms t =
+              shared_terms ? terms[i] :
+                             CalculateLightTerms(dst->mvPosition, dst->normal[0], GetLight(i), alphachan);
+          LightAlpha(t, GetLight(i), alphachan, lightCol);
+        }
       }
 
       int light_a = std::clamp(static_cast<int>(lightCol), 0, 255);
