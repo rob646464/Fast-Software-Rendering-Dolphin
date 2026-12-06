@@ -387,6 +387,41 @@ void Tev::Indirect(const BPMemory& bp, unsigned int stageNum, s32 s, s32 t)
   }
 }
 
+// The range fog adjustment factor for pixels in column x.
+float Tev::CalculateFogAdjust(s32 x) const
+{
+  const BatchState& state = *m_state;
+  const BPMemory& bp = state.bp;
+
+  // TODO: This is untested and should definitely be checked against real hw.
+  // - No idea if offset is really normalized against the viewport width or against the
+  // projection matrix or yet something else
+  // - scaling of the "k" coefficient isn't clear either.
+
+  // First, calculate the offset from the viewport center (normalized to 0..1)
+  const float offset =
+      (x - (static_cast<s32>(bp.fogRange.Base.Center.Value()) - 342)) /
+      static_cast<float>(state.viewport_wd);
+
+  // Based on that, choose the index such that points which are far away from the z-axis use the
+  // 10th "k" value and such that central points use the first value.
+  float floatindex = 9.f - std::abs(offset) * 9.f;
+  floatindex = std::clamp(floatindex, 0.f, 9.f);  // TODO: This shouldn't be necessary!
+
+  // Get the two closest integer indices, look up the corresponding samples
+  const int indexlower = (int)floatindex;
+  const int indexupper = indexlower + 1;
+  // Look up coefficient... Seems like multiplying by 4 makes Fortune Street work properly (fog
+  // is too strong without the factor)
+  const float klower = bp.fogRange.K[indexlower / 2].GetValue(indexlower % 2) * 4.f;
+  const float kupper = bp.fogRange.K[indexupper / 2].GetValue(indexupper % 2) * 4.f;
+
+  // linearly interpolate the samples and multiple ze by the resulting adjustment factor
+  const float factor = indexupper - floatindex;
+  const float k = klower * factor + kupper * (1.f - factor);
+  return sqrt(offset * offset + k * k) / k;
+}
+
 void Tev::Draw()
 {
   ASSERT(Position[0] >= 0 && Position[0] < s32(EFB_WIDTH));
@@ -751,50 +786,30 @@ void Tev::Draw()
       // ze = A/(B - (Zs >> B_SHF))
       const s32 denom = bp.fog.b_magnitude - (Position[2] >> bp.fog.b_shift);
       // in addition downscale magnitude and zs to 0.24 bits
-      ze = (bp.fog.GetA() * 16777215.0f) / static_cast<float>(denom);
+      ze = (m_fog_a * 16777215.0f) / static_cast<float>(denom);
     }
     else
     {
       // orthographic
       // ze = a*Zs
       // in addition downscale zs to 0.24 bits
-      ze = bp.fog.GetA() * (static_cast<float>(Position[2]) / 16777215.0f);
+      ze = m_fog_a * (static_cast<float>(Position[2]) / 16777215.0f);
     }
 
     if (bp.fogRange.Base.Enabled)
     {
-      // TODO: This is untested and should definitely be checked against real hw.
-      // - No idea if offset is really normalized against the viewport width or against the
-      // projection matrix or yet something else
-      // - scaling of the "k" coefficient isn't clear either.
-
-      // First, calculate the offset from the viewport center (normalized to 0..1)
-      const float offset =
-          (Position[0] - (static_cast<s32>(bp.fogRange.Base.Center.Value()) - 342)) /
-          static_cast<float>(state.viewport_wd);
-
-      // Based on that, choose the index such that points which are far away from the z-axis use the
-      // 10th "k" value and such that central points use the first value.
-      float floatindex = 9.f - std::abs(offset) * 9.f;
-      floatindex = std::clamp(floatindex, 0.f, 9.f);  // TODO: This shouldn't be necessary!
-
-      // Get the two closest integer indices, look up the corresponding samples
-      const int indexlower = (int)floatindex;
-      const int indexupper = indexlower + 1;
-      // Look up coefficient... Seems like multiplying by 4 makes Fortune Street work properly (fog
-      // is too strong without the factor)
-      const float klower = bp.fogRange.K[indexlower / 2].GetValue(indexlower % 2) * 4.f;
-      const float kupper = bp.fogRange.K[indexupper / 2].GetValue(indexupper % 2) * 4.f;
-
-      // linearly interpolate the samples and multiple ze by the resulting adjustment factor
-      const float factor = indexupper - floatindex;
-      const float k = klower * factor + kupper * (1.f - factor);
-      const float x_adjust = sqrt(offset * offset + k * k) / k;
-      ze *= x_adjust;  // NOTE: This is basically dividing by a cosine (hidden behind
-                       // GXInitFogAdjTable): 1/cos = c/b = sqrt(a^2+b^2)/b
+      // The adjustment only depends on x within a batch.
+      FogAdjust& adjust = m_fog_adjust[Position[0]];
+      if (adjust.epoch != m_fog_epoch)
+      {
+        adjust.factor = CalculateFogAdjust(Position[0]);
+        adjust.epoch = m_fog_epoch;
+      }
+      ze *= adjust.factor;  // NOTE: This is basically dividing by a cosine (hidden behind
+                            // GXInitFogAdjTable): 1/cos = c/b = sqrt(a^2+b^2)/b
     }
 
-    ze -= bp.fog.GetC();
+    ze -= m_fog_c;
 
     // clamp 0 to 1
     float fog = std::clamp(ze, 0.f, 1.f);
@@ -885,6 +900,14 @@ void Tev::SetBatchState(const BatchState& state)
     m_initial_regs[i].g = state.colors[i][1];
     m_initial_regs[i].b = state.colors[i][2];
     m_initial_regs[i].a = state.colors[i][3];
+  }
+  m_fog_a = state.bp.fog.GetA();
+  m_fog_c = state.bp.fog.GetC();
+  if (++m_fog_epoch == 0)
+  {
+    // Start over, so that no entry looks valid by accident.
+    m_fog_adjust = {};
+    m_fog_epoch = 1;
   }
   BuildStagePrograms();
 }

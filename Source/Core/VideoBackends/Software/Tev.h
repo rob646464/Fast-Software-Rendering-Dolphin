@@ -8,6 +8,7 @@
 #include "Common/EnumMap.h"
 #include "VideoCommon/BPMemory.h"
 #include "VideoCommon/PerfQueryBase.h"
+#include "VideoCommon/VideoCommon.h"
 
 struct BatchState;
 
@@ -112,6 +113,19 @@ class Tev
   std::array<TevColor, 4> KonstantColors;
   // The initial values of the registers for every pixel of the batch.
   std::array<TevColor, 4> m_initial_regs;
+  // Fog parameters of the batch.
+  float m_fog_a = 0;
+  float m_fog_c = 0;
+  // The range fog adjustment factor for each x, which only depends on x within a batch, computed
+  // when first needed. An entry is valid when its epoch is m_fog_epoch.
+  struct FogAdjust
+  {
+    u32 epoch;
+    float factor;
+  };
+  std::array<FogAdjust, EFB_WIDTH> m_fog_adjust{};
+  u32 m_fog_epoch = 0;
+  float CalculateFogAdjust(s32 x) const;
   TevColor RawTexColor;
   TevColor TexColor;
   TevColor RasColor;
