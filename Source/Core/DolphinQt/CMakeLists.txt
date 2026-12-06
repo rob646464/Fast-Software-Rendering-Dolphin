@@ -96,10 +96,6 @@ add_executable(dolphin-emu
   Config/ControllersPane.h
   Config/FilesystemWidget.cpp
   Config/FilesystemWidget.h
-  Config/FreeLookWidget.cpp
-  Config/FreeLookWidget.h
-  Config/FreeLookWindow.cpp
-  Config/FreeLookWindow.h
   Config/GameConfigEdit.cpp
   Config/GameConfigEdit.h
   Config/GameConfigHighlighter.cpp
@@ -150,8 +146,6 @@ add_executable(dolphin-emu
   Config/Mapping/GCPadEmu.h
   Config/Mapping/GCPadWiiUConfigDialog.cpp
   Config/Mapping/GCPadWiiUConfigDialog.h
-  Config/Mapping/Hotkey3D.cpp
-  Config/Mapping/Hotkey3D.h
   Config/Mapping/HotkeyControllerProfile.cpp
   Config/Mapping/HotkeyControllerProfile.h
   Config/Mapping/HotkeyDebugging.cpp

@@ -26,21 +26,13 @@ private:
   void CreateWidgets();
   void ConnectWidgets();
   void AddDescriptions();
-  void OnBackendChanged();
   void OnEmulationStateChanged(bool running);
 
   // Debugging
-  ConfigBool* m_enable_wireframe;
-  ConfigBool* m_enable_format_overlay;
-  ConfigBool* m_enable_api_validation;
   ConfigBool* m_log_render_time;
 
   // Utility
-  ConfigBool* m_prefetch_custom_textures;
-  ConfigBool* m_dump_efb_target;
   ConfigBool* m_dump_xfb_target;
-  ConfigBool* m_disable_vram_copies;
-  ConfigBool* m_load_custom_textures;
   ConfigBool* m_enable_graphics_mods;
 
   // Texture dumping
@@ -56,10 +48,7 @@ private:
 
   // Misc
   ConfigBool* m_enable_prog_scan;
-  ConfigBool* m_backend_multithreading;
-  ConfigBool* m_prefer_vs_for_point_line_expansion;
-  ConfigBool* m_cpu_cull;
-  ConfigBool* m_borderless_fullscreen;
+  ConfigInteger* m_sw_rasterizer_threads;
 
   // Misc (Cropping)
   ConfigBool* m_crop_to_aspect_ratio;
@@ -69,10 +58,6 @@ private:
   ConfigInteger* m_crop_custom_top;
   ConfigInteger* m_crop_custom_right;
   ConfigInteger* m_crop_custom_bottom;
-
-  // Experimental
-  ConfigBool* m_defer_efb_access_invalidation;
-  ConfigBool* m_manual_texture_sampling;
 
   Config::Layer* m_game_layer = nullptr;
 };

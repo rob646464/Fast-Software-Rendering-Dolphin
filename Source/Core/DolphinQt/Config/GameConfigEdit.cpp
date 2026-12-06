@@ -33,10 +33,6 @@ GameConfigEdit::GameConfigEdit(QWidget* parent, QString path, bool read_only)
   AddDescription(QStringLiteral("Core"),
                  tr("Section that contains most CPU and Hardware related settings."));
 
-  AddDescription(QStringLiteral("CPUThread"), tr("Controls whether or not Dual Core should be "
-                                                 "enabled. Can improve performance but can also "
-                                                 "cause issues. Defaults to <b>True</b>"));
-
   AddDescription(QStringLiteral("FastDiscSpeed"),
                  tr("Emulate the disc speed of real hardware. Disabling can cause instability. "
                     "Defaults to <b>True</b>"));

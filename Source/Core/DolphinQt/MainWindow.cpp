@@ -76,7 +76,6 @@
 #include "DolphinQt/AboutDialog.h"
 #include "DolphinQt/Achievements/AchievementsWindow.h"
 #include "DolphinQt/CheatsManager.h"
-#include "DolphinQt/Config/FreeLookWindow.h"
 #include "DolphinQt/Config/LogConfigWidget.h"
 #include "DolphinQt/Config/LogWidget.h"
 #include "DolphinQt/Config/Mapping/MappingWindow.h"
@@ -551,7 +550,6 @@ void MainWindow::ConnectMenuBar()
   connect(m_menu_bar, &MenuBar::ConfigureAudio, this, &MainWindow::ShowAudioWindow);
   connect(m_menu_bar, &MenuBar::ConfigureControllers, this, &MainWindow::ShowControllersWindow);
   connect(m_menu_bar, &MenuBar::ConfigureHotkeys, this, &MainWindow::ShowHotkeyDialog);
-  connect(m_menu_bar, &MenuBar::ConfigureFreelook, this, &MainWindow::ShowFreeLookWindow);
 
   // Tools
   connect(m_menu_bar, &MenuBar::ShowMemcardManager, this, &MainWindow::ShowMemcardManager);
@@ -1341,24 +1339,6 @@ void MainWindow::ShowTriforceWindow()
 {
   ShowSettingsWindow();
   m_settings_window->SelectPane(SettingsWindowPaneIndex::Triforce);
-}
-
-void MainWindow::ShowFreeLookWindow()
-{
-  if (!m_freelook_window)
-  {
-    m_freelook_window = new FreeLookWindow(this);
-    InstallHotkeyFilter(m_freelook_window);
-
-#ifdef USE_RETRO_ACHIEVEMENTS
-    connect(m_freelook_window, &FreeLookWindow::OpenAchievementSettings, this,
-            &MainWindow::ShowAchievementSettings);
-#endif  // USE_RETRO_ACHIEVEMENTS
-  }
-
-  m_freelook_window->show();
-  m_freelook_window->raise();
-  m_freelook_window->activateWindow();
 }
 
 void MainWindow::ShowSettingsWindow()

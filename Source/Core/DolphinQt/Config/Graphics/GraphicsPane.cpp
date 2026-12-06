@@ -48,8 +48,6 @@ void GraphicsPane::CreateMainLayout()
   auto* const hacks_widget = new HacksWidget(this);
   auto* const advanced_widget = new AdvancedWidget(this);
 
-  connect(general_widget, &GeneralWidget::BackendChanged, this, &GraphicsPane::OnBackendChanged);
-
   QWidget* const wrapped_general = GetWrappedWidget(general_widget);
   QWidget* const wrapped_enhancements = GetWrappedWidget(enhancements_widget);
   QWidget* const wrapped_hacks = GetWrappedWidget(hacks_widget);

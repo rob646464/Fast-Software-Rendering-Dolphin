@@ -53,7 +53,6 @@ private:
   ToolTipComboBox* m_combobox_speedlimit;
   ToolTipComboBox* m_combobox_update_track;
   ConfigChoiceMap<DiscIO::Region>* m_combobox_fallback_region;
-  ConfigBool* m_checkbox_dualcore;
   ConfigBool* m_checkbox_cheats;
   ConfigBool* m_checkbox_load_games_into_memory;
   ConfigBool* m_checkbox_override_region_settings;

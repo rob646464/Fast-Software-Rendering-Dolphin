@@ -116,7 +116,9 @@ System::~System() = default;
 
 void System::Initialize()
 {
-  m_separate_cpu_and_gpu_threads = Config::Get(Config::MAIN_CPU_THREAD);
+  // This build always runs single-core: the GPU is emulated on the CPU thread, which is more
+  // accurate than dual-core. The CPUThread setting (game INIs, movies, netplay) is ignored.
+  m_separate_cpu_and_gpu_threads = false;
   m_mmu_enabled = Config::Get(Config::MAIN_MMU);
   m_pause_on_panic_enabled = Config::Get(Config::MAIN_PAUSE_ON_PANIC);
   m_simulated_memory_size = SConfig::GetInstance().GetSimulatedMemorySize();

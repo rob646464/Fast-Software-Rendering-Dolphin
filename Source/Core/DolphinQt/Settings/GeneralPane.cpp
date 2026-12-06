@@ -83,7 +83,6 @@ void GeneralPane::OnEmulationStateChanged(Core::State state)
 {
   const bool running = state != Core::State::Uninitialized;
 
-  m_checkbox_dualcore->setEnabled(!running);
   m_checkbox_cheats->setEnabled(!running);
   m_checkbox_load_games_into_memory->setEnabled(!running);
   m_checkbox_override_region_settings->setEnabled(!running);
@@ -129,8 +128,6 @@ void GeneralPane::CreateBasic()
   basic_group->setLayout(basic_group_layout);
   m_main_layout->addWidget(basic_group);
 
-  m_checkbox_dualcore = new ConfigBool(tr("Enable Dual Core (speedhack)"), Config::MAIN_CPU_THREAD);
-  basic_group_layout->addWidget(m_checkbox_dualcore);
 
   m_checkbox_cheats = new ConfigBool(tr("Enable Cheats"), Config::MAIN_ENABLE_CHEATS);
   basic_group_layout->addWidget(m_checkbox_cheats);
@@ -318,12 +315,6 @@ void GeneralPane::GenerateNewIdentity()
 
 void GeneralPane::AddDescriptions()
 {
-  static constexpr char TR_DUALCORE_DESCRIPTION[] =
-      QT_TR_NOOP("Separates CPU and GPU emulation work to separate threads. Reduces single-thread "
-                 "burden by spreading Dolphin's heaviest load across two cores, which usually "
-                 "improves performance. However, it can result in glitches and crashes."
-                 "<br><br>This setting cannot be changed while emulation is active."
-                 "<br><br><dolphin_emphasis>If unsure, leave this unchecked.</dolphin_emphasis>");
   static constexpr char TR_CHEATS_DESCRIPTION[] = QT_TR_NOOP(
       "Enables the use of AR and Gecko cheat codes which can be used to modify games' behavior. "
       "These codes can be configured with the Cheats Manager in the Tools menu."
@@ -383,7 +374,6 @@ void GeneralPane::AddDescriptions()
                  "future statistics to be unassociated with your previous statistics.");
 #endif
 
-  m_checkbox_dualcore->SetDescription(tr(TR_DUALCORE_DESCRIPTION));
 
   m_checkbox_cheats->SetDescription(tr(TR_CHEATS_DESCRIPTION));
 

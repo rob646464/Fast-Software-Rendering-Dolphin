@@ -18,7 +18,6 @@
 #include "Common/Config/Layer.h"
 #include "Common/FileUtil.h"
 
-#include "Core/Config/GraphicsSettings.h"
 #include "Core/Config/MainSettings.h"
 #include "Core/ConfigLoaders/GameConfigLoader.h"
 #include "Core/ConfigManager.h"
@@ -99,18 +98,11 @@ void GameConfigWidget::CreateWidgets()
   auto* core_layout = new QGridLayout;
   core_box->setLayout(core_layout);
 
-  m_enable_dual_core = new ConfigBool(tr("Enable Dual Core"), Config::MAIN_CPU_THREAD, layer);
   m_enable_mmu = new ConfigBool(tr("Enable MMU"), Config::MAIN_MMU, layer);
   m_enable_fprf = new ConfigBool(tr("Enable FPRF"), Config::MAIN_FPRF, layer);
-  m_sync_gpu = new ConfigBool(tr("Synchronize GPU thread"), Config::MAIN_SYNC_GPU, layer);
   m_emulate_disc_speed =
       new ConfigBool(tr("Emulate Disc Speed"), Config::MAIN_FAST_DISC_SPEED, layer, true);
   m_use_dsp_hle = new ConfigBool(tr("DSP HLE (fast)"), Config::MAIN_DSP_HLE, layer);
-
-  const std::vector<std::string> choice{tr("auto").toStdString(), tr("none").toStdString(),
-                                        tr("fake-completion").toStdString()};
-  m_deterministic_dual_core =
-      new ConfigStringChoice(choice, Config::MAIN_GPU_DETERMINISM_MODE, layer);
 
   m_enable_mmu->SetDescription(tr(
       "Enables the Memory Management Unit, needed for some games. (ON = Compatible, OFF = Fast)"));
@@ -118,64 +110,18 @@ void GameConfigWidget::CreateWidgets()
   m_enable_fprf->SetDescription(
       tr("Enables Floating Point Result Flag calculation, needed for a few "
          "games. (ON = Compatible, OFF = Fast)"));
-  m_sync_gpu->SetDescription(
-      tr("Synchronizes the GPU and CPU threads to help prevent random freezes "
-         "in Dual core mode. (ON = Compatible, OFF = Fast)"));
   m_emulate_disc_speed->SetDescription(
       tr("Enable emulated disc speed. Disabling this can cause crashes "
          "and other problems in some games. "
          "(ON = Compatible, OFF = Unlocked)"));
 
-  core_layout->addWidget(m_enable_dual_core, 0, 0);
-  core_layout->addWidget(m_enable_mmu, 1, 0);
-  core_layout->addWidget(m_enable_fprf, 2, 0);
-  core_layout->addWidget(m_sync_gpu, 3, 0);
-  core_layout->addWidget(m_emulate_disc_speed, 4, 0);
-  core_layout->addWidget(m_use_dsp_hle, 5, 0);
-  core_layout->addWidget(new QLabel(tr("Deterministic dual core:")), 6, 0);
-  core_layout->addWidget(m_deterministic_dual_core, 6, 1);
-
-  // Stereoscopy
-  auto* stereoscopy_box = new QGroupBox(tr("Stereoscopy"));
-  auto* stereoscopy_layout = new QGridLayout;
-  stereoscopy_box->setLayout(stereoscopy_layout);
-
-  m_depth_slider =
-      new ConfigFloatSlider(100, 200, Config::GFX_STEREO_DEPTH_PERCENTAGE, 1.0f, layer);
-  m_convergence_slider =
-      new ConfigFloatSlider(0, 1000, Config::GFX_STEREO_CONVERGENCE, 0.01f, layer);
-  auto* const depth_slider_value = new QtUtils::FixedSizeLabel();
-  auto* const convergence_slider_value = new QtUtils::FixedSizeLabel();
-  m_use_monoscopic_shadows =
-      new ConfigBool(tr("Monoscopic Shadows"), Config::GFX_STEREO_EFB_MONO_DEPTH, layer);
-
-  m_depth_slider->SetDescription(
-      tr("This value is multiplied with the depth set in the graphics configuration."));
-  m_convergence_slider->SetDescription(
-      tr("This value is added to the convergence value set in the graphics configuration."));
-  m_use_monoscopic_shadows->SetDescription(
-      tr("Use a single depth buffer for both eyes. Needed for a few games."));
-
-  stereoscopy_layout->addWidget(new ConfigFloatLabel(tr("Depth Percentage:"), m_depth_slider), 0,
-                                0);
-  stereoscopy_layout->addWidget(m_depth_slider, 0, 1);
-  stereoscopy_layout->addWidget(depth_slider_value, 0, 2);
-  stereoscopy_layout->addWidget(new ConfigFloatLabel(tr("Convergence:"), m_convergence_slider), 1,
-                                0);
-  stereoscopy_layout->addWidget(m_convergence_slider, 1, 1);
-  stereoscopy_layout->addWidget(convergence_slider_value, 1, 2);
-  stereoscopy_layout->addWidget(m_use_monoscopic_shadows, 2, 0);
-
-  depth_slider_value->setText(QString::asprintf("%.0f%%", m_depth_slider->GetValue()));
-  convergence_slider_value->setText(QString::asprintf("%.2f", m_convergence_slider->GetValue()));
-  // Reserve space for the widest possible values so the changing label text doesn't resize the
-  // column and jiggle the sliders.
-  depth_slider_value->SetSizeHintText(QStringLiteral("999%"));
-  convergence_slider_value->SetSizeHintText(QStringLiteral("1000.00"));
+  core_layout->addWidget(m_enable_mmu, 0, 0);
+  core_layout->addWidget(m_enable_fprf, 1, 0);
+  core_layout->addWidget(m_emulate_disc_speed, 2, 0);
+  core_layout->addWidget(m_use_dsp_hle, 3, 0);
 
   auto* general_layout = new QVBoxLayout;
   general_layout->addWidget(core_box);
-  general_layout->addWidget(stereoscopy_box);
   general_layout->addStretch();
 
   auto* general_widget = new QWidget;
@@ -252,20 +198,9 @@ void GameConfigWidget::CreateWidgets()
     m_prev_tab_index = index;
   });
 
-  connect(m_depth_slider, &ConfigFloatSlider::valueChanged, this, [this, depth_slider_value] {
-    depth_slider_value->setText(QString::asprintf("%.0f%%", m_depth_slider->GetValue()));
-  });
-  connect(m_convergence_slider, &ConfigFloatSlider::valueChanged, this,
-          [this, convergence_slider_value] {
-            convergence_slider_value->setText(
-                QString::asprintf("%.2f", m_convergence_slider->GetValue()));
-          });
-
   const QString help_msg = tr(
       "Italics mark default game settings, bold marks user settings.\nRight-click to remove user "
-      "settings.\nGraphics tabs don't display the value of a default game setting.\nAnti-Aliasing "
-      "settings are disabled when the global graphics backend doesn't "
-      "match the game setting.");
+      "settings.\nGraphics tabs don't display the value of a default game setting.");
 
   auto* const help_label = new QLabel(tr("These settings override core Dolphin settings."));
 
@@ -318,31 +253,12 @@ void GameConfigWidget::LoadSettings()
     }
   };
 
-  auto update_int = [this](auto config) {
-    const Config::Location& setting = config->GetLocation();
-
-    if (m_layer->Exists(setting) || !m_global_layer->Exists(setting))
-      return;
-
-    std::optional<int> value = m_global_layer->Get<int>(setting);
-
-    if (value.has_value())
-    {
-      const QSignalBlocker blocker(config);
-      config->setValue(value.value());
-    }
-  };
-
-  for (ConfigBool* config : {m_enable_dual_core, m_enable_mmu, m_enable_fprf, m_sync_gpu,
-                             m_use_dsp_hle, m_use_monoscopic_shadows})
+  for (ConfigBool* config : {m_enable_mmu, m_enable_fprf, m_use_dsp_hle})
   {
     update_bool(config);
   }
 
   update_bool(m_emulate_disc_speed, true);
-
-  update_int(m_depth_slider);
-  update_int(m_convergence_slider);
 }
 
 void GameConfigWidget::SetItalics()
