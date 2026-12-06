@@ -270,6 +270,20 @@ size_t GetReadableSize(std::span<const u8> span, size_t size)
   return std::min(span.size(), size);
 }
 
+// Everything that the decoder depends on besides the bytes it reads (hashed along with them).
+struct HashedParams
+{
+  u32 texfmt;
+  u32 tlutfmt;
+  u32 rgba8_from_tmem;
+  s32 width_minus_1;
+  s32 height_minus_1;
+  u32 image_size;
+  u32 image_odd_size;
+  u32 tlut_size;
+};
+
+
 // on_gpu_thread: whether this is the GPU thread, which may decode on the vertex helper threads.
 const DecodedLevel* LookupLevel(const BPMemory& bp, u8 texmap, s32 mip, bool on_gpu_thread)
 {
@@ -277,20 +291,7 @@ const DecodedLevel* LookupLevel(const BPMemory& bp, u8 texmap, s32 mip, bool on_
   const int width = src.image_width_minus_1 + 1;
   const int height = src.image_height_minus_1 + 1;
 
-  // Hash all of the inputs of the decoder.
-  XXH3_state_t state;
-  XXH3_128bits_reset(&state);
-  struct
-  {
-    u32 texfmt;
-    u32 tlutfmt;
-    u32 rgba8_from_tmem;
-    s32 width_minus_1;
-    s32 height_minus_1;
-    u32 image_size;
-    u32 image_odd_size;
-    u32 tlut_size;
-  } hashed_params = {
+  HashedParams hashed_params = {
       static_cast<u32>(src.texfmt),
       static_cast<u32>(src.tlutfmt),
       src.rgba8_from_tmem,
@@ -321,11 +322,21 @@ const DecodedLevel* LookupLevel(const BPMemory& bp, u8 texmap, s32 mip, bool on_
   hashed_params.image_size = static_cast<u32>(image.size());
   hashed_params.image_odd_size = static_cast<u32>(image_odd.size());
   hashed_params.tlut_size = static_cast<u32>(tlut.size());
-  XXH3_128bits_update(&state, &hashed_params, sizeof(hashed_params));
-  XXH3_128bits_update(&state, image.data(), image.size());
-  XXH3_128bits_update(&state, image_odd.data(), image_odd.size());
-  XXH3_128bits_update(&state, tlut.data(), tlut.size());
-  const LevelKey key{XXH3_128bits_digest(&state)};
+
+  // Hash all of the inputs of the decoder. Each span is hashed in one go (cheaper than streaming
+  // them for the small levels that most batches use), then the hashes along with the parameters.
+  struct
+  {
+    HashedParams params;
+    XXH128_hash_t image;
+    XXH128_hash_t image_odd;
+    XXH128_hash_t tlut;
+  } hashes = {hashed_params, XXH3_128bits(image.data(), image.size()), {}, {}};
+  if (!image_odd.empty())
+    hashes.image_odd = XXH3_128bits(image_odd.data(), image_odd.size());
+  if (!tlut.empty())
+    hashes.tlut = XXH3_128bits(tlut.data(), tlut.size());
+  const LevelKey key{XXH3_128bits(&hashes, sizeof(hashes))};
 
   std::lock_guard lock(s_cache_mutex);
 
