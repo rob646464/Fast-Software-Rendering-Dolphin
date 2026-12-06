@@ -267,8 +267,10 @@ static constexpr u64 JOB_RING_SIZE = 32768;
 static constexpr u64 PUBLISH_JOBS = 8;
 static constexpr u64 BATCH_RING_SIZE = 1024;
 // Pauses that an idle vertex helper spins for before sleeping: batches often come in quick
-// succession, and waking up a sleeping helper takes longer than transforming a small batch.
-static constexpr int HELPER_SPIN = 16384;
+// succession, and waking up a sleeping helper takes longer than transforming a small batch. Not
+// much longer though: spinning helpers take time away from the hyperthreads they share a core
+// with (such as the GPU thread's).
+static constexpr int HELPER_SPIN = 1024;
 
 namespace
 {
