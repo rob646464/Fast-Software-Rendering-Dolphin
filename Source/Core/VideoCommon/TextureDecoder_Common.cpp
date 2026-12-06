@@ -8,6 +8,7 @@
 #include <span>
 
 #include "Common/CommonTypes.h"
+#include "Common/Intrinsics.h"
 #include "Common/MsgHandler.h"
 #include "Common/SpanUtils.h"
 #include "Common/Swap.h"
@@ -709,7 +710,44 @@ void TexDecoder_DecodeXFB(u8* dst, const u8* src, u32 width, u32 height, u32 str
   for (u32 y = 0; y < height; y++)
   {
     const u8* row_ptr = src_ptr;
-    for (u32 x = 0; x < width; x += 2)
+    u32 x = 0;
+#if defined(_M_X86_64)
+    // 4 pixels (2 color samples) at a time, with the same float operations as below.
+    const __m128 c_y = _mm_set1_ps(1.164f);
+    const __m128 c_rv = _mm_set1_ps(1.596f);
+    const __m128 c_gu = _mm_set1_ps(0.392f);
+    const __m128 c_gv = _mm_set1_ps(0.813f);
+    const __m128 c_bu = _mm_set1_ps(2.017f);
+    const __m128i alpha = _mm_set1_epi32(0xff);
+    for (; x + 4 <= width; x += 4)
+    {
+      // Y1 U Y2 V Y1 U Y2 V -> 32-bit lanes (Y | U or V << 16)
+      const __m128i yuv = _mm_unpacklo_epi8(
+          _mm_loadl_epi64(reinterpret_cast<const __m128i*>(row_ptr)), _mm_setzero_si128());
+      row_ptr += 8;
+      const __m128i y_int = _mm_and_si128(yuv, _mm_set1_epi32(0xffff));
+      const __m128i uv_int = _mm_srli_epi32(yuv, 16);
+      const __m128 yf = _mm_cvtepi32_ps(_mm_sub_epi32(y_int, _mm_set1_epi32(16)));
+      const __m128i uv_centered = _mm_sub_epi32(uv_int, _mm_set1_epi32(128));
+      const __m128 uf = _mm_cvtepi32_ps(_mm_shuffle_epi32(uv_centered, _MM_SHUFFLE(2, 2, 0, 0)));
+      const __m128 vf = _mm_cvtepi32_ps(_mm_shuffle_epi32(uv_centered, _MM_SHUFFLE(3, 3, 1, 1)));
+
+      const __m128 ys = _mm_mul_ps(c_y, yf);
+      const __m128i r = _mm_cvttps_epi32(_mm_add_ps(ys, _mm_mul_ps(c_rv, vf)));
+      const __m128i g = _mm_cvttps_epi32(
+          _mm_sub_ps(_mm_sub_ps(ys, _mm_mul_ps(c_gu, uf)), _mm_mul_ps(c_gv, vf)));
+      const __m128i b = _mm_cvttps_epi32(_mm_add_ps(ys, _mm_mul_ps(c_bu, uf)));
+
+      // Clamp to 0-255 (the values fit in 16 bits): R0-3 G0-3 B0-3 A0-3
+      const __m128i planar =
+          _mm_packus_epi16(_mm_packs_epi32(r, g), _mm_packs_epi32(b, alpha));
+      const __m128i rg = _mm_unpacklo_epi8(planar, _mm_srli_si128(planar, 4));
+      const __m128i ba = _mm_unpacklo_epi8(_mm_srli_si128(planar, 8), _mm_srli_si128(planar, 12));
+      _mm_storeu_si128(reinterpret_cast<__m128i*>(dst_ptr), _mm_unpacklo_epi16(rg, ba));
+      dst_ptr += 16;
+    }
+#endif
+    for (; x < width; x += 2)
     {
       // We do this one color sample (aka 2 RGB pixels) at a time
       int Y1 = int(*(row_ptr++)) - 16;
