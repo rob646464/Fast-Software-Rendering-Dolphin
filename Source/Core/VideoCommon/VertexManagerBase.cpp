@@ -566,7 +566,9 @@ void VertexManagerBase::Flush()
   Common::SmallVector<u32, 8> texture_units;
   std::array<SamplerState, 8> samplers;
   Common::SmallVector<SubmittedSampledTexture, 8> sampled_textures;
-  if (!m_cull_all)
+  const bool load_textures = SamplesCachedTextures() || g_ActiveConfig.bGraphicMods ||
+                             g_ActiveConfig.bDumpTextures || g_ActiveConfig.bHiresTextures;
+  if (!m_cull_all && load_textures)
   {
     if (!g_ActiveConfig.bGraphicMods)
     {
@@ -637,7 +639,8 @@ void VertexManagerBase::Flush()
     // Texture loading can cause palettes to be applied (-> uniforms -> draws).
     // Palette application does not use vertices, only a full-screen quad, so this is okay.
     // Same with GPU texture decoding, which uses compute shaders.
-    g_texture_cache->BindTextures(used_textures, samplers);
+    if (load_textures)
+      g_texture_cache->BindTextures(used_textures, samplers);
 
     if (!skip)
     {

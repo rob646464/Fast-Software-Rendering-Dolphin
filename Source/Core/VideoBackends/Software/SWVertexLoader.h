@@ -25,6 +25,8 @@ public:
 
 protected:
   void DrawCurrentBatch(u32 base_index, u32 num_indices, u32 base_vertex) override;
+  // The rasterizer samples textures from emulated memory (see TextureSampler).
+  bool SamplesCachedTextures() const override { return false; }
 
   void DrawSerial(const PortableVertexDeclaration& vdec, u32 num_indices);
   // Returns false if the batch isn't worth splitting up (nothing was drawn then).

@@ -218,6 +218,11 @@ protected:
   // Issues the draw call for the current batch in the backend.
   virtual void DrawCurrentBatch(u32 base_index, u32 num_indices, u32 base_vertex);
 
+  // Whether draws sample the textures that the texture cache loads and binds. A backend that reads
+  // textures from emulated memory itself doesn't need them, unless something else (texture
+  // dumping, custom textures, graphics mods) does.
+  virtual bool SamplesCachedTextures() const { return true; }
+
   u32 GetRemainingSize() const;
   u32 GetRemainingIndices(OpcodeDecoder::Primitive primitive) const;
 
