@@ -903,11 +903,22 @@ void Tev::SetBatchState(const BatchState& state)
   }
   m_fog_a = state.bp.fog.GetA();
   m_fog_c = state.bp.fog.GetC();
-  if (++m_fog_epoch == 0)
+  // Compared and copied as bytes, padding included (zeroed here).
+  FogAdjustInputs fog_inputs;
+  std::memset(&fog_inputs, 0, sizeof(fog_inputs));
+  std::memcpy(&fog_inputs.range, &state.bp.fogRange, sizeof(fog_inputs.range));
+  fog_inputs.viewport_wd = state.viewport_wd;
+  fog_inputs.float_control = state.float_control;
+  if (m_fog_epoch == 0 ||
+      std::memcmp(&fog_inputs, &m_fog_adjust_inputs, sizeof(fog_inputs)) != 0)
   {
-    // Start over, so that no entry looks valid by accident.
-    m_fog_adjust = {};
-    m_fog_epoch = 1;
+    std::memcpy(&m_fog_adjust_inputs, &fog_inputs, sizeof(fog_inputs));
+    if (++m_fog_epoch == 0)
+    {
+      // Start over, so that no entry looks valid by accident.
+      m_fog_adjust = {};
+      m_fog_epoch = 1;
+    }
   }
   BuildStagePrograms();
 }

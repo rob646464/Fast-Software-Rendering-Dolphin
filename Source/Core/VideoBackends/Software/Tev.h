@@ -116,8 +116,16 @@ class Tev
   // Fog parameters of the batch.
   float m_fog_a = 0;
   float m_fog_c = 0;
-  // The range fog adjustment factor for each x, which only depends on x within a batch, computed
-  // when first needed. An entry is valid when its epoch is m_fog_epoch.
+  // The range fog adjustment factor for each x, which only depends on x and the inputs in
+  // FogAdjustInputs, computed when first needed. An entry is valid when its epoch is m_fog_epoch,
+  // which changes when those inputs do.
+  struct FogAdjustInputs
+  {
+    FogRangeParams range;
+    float viewport_wd;
+    u64 float_control;
+  };
+  FogAdjustInputs m_fog_adjust_inputs{};
   struct FogAdjust
   {
     u32 epoch;
