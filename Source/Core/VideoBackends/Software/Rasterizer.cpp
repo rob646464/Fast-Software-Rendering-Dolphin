@@ -1881,6 +1881,26 @@ static void RasterizeTriangle(RasterContext& context, int thread_index, int num_
   for (s32 y = NextOwnedRow(block_miny, thread_index, num_threads); y < maxy;
        y = NextOwnedRow(y + BLOCK_SIZE, thread_index, num_threads))
   {
+#if defined(_M_X86_64)
+    // The half-space functions at the 4 corners of the block (lanes: x0 y0, x1 y0, x0 y1, x1 y1)
+    // for each edge. They are linear in x, so they're stepped from block to block, with the same
+    // integer results as evaluating them for every block.
+    const auto corners = [&](s32 C, s32 DX, s32 DY) {
+      const s32 x0 = block_minx << 4;
+      const s32 x1 = (block_minx + BLOCK_SIZE - 1) << 4;
+      const s32 y0 = y << 4;
+      const s32 y1 = (y + BLOCK_SIZE - 1) << 4;
+      return _mm_setr_epi32(C + DX * y0 - DY * x0, C + DX * y0 - DY * x1, C + DX * y1 - DY * x0,
+                            C + DX * y1 - DY * x1);
+    };
+    __m128i edge_a = corners(C1, DX12, DY12);
+    __m128i edge_b = corners(C2, DX23, DY23);
+    __m128i edge_c = corners(C3, DX31, DY31);
+    const __m128i step_a = _mm_set1_epi32(DY12 * (BLOCK_SIZE << 4));
+    const __m128i step_b = _mm_set1_epi32(DY23 * (BLOCK_SIZE << 4));
+    const __m128i step_c = _mm_set1_epi32(DY31 * (BLOCK_SIZE << 4));
+    const __m128i zero = _mm_setzero_si128();
+#endif
 
     for (s32 x = block_minx; x < maxx; x += BLOCK_SIZE)
     {
@@ -1889,8 +1909,17 @@ static void RasterizeTriangle(RasterContext& context, int thread_index, int num_
 
       // Corners of block
       s32 x0 = x << 4;
-      s32 x1 = x1_ << 4;
       s32 y0 = y << 4;
+
+#if defined(_M_X86_64)
+      const int a = _mm_movemask_ps(_mm_castsi128_ps(_mm_cmpgt_epi32(edge_a, zero)));
+      const int b = _mm_movemask_ps(_mm_castsi128_ps(_mm_cmpgt_epi32(edge_b, zero)));
+      const int c = _mm_movemask_ps(_mm_castsi128_ps(_mm_cmpgt_epi32(edge_c, zero)));
+      edge_a = _mm_sub_epi32(edge_a, step_a);
+      edge_b = _mm_sub_epi32(edge_b, step_b);
+      edge_c = _mm_sub_epi32(edge_c, step_c);
+#else
+      s32 x1 = x1_ << 4;
       s32 y1 = y1_ << 4;
 
       // Evaluate half-space functions
@@ -1911,6 +1940,7 @@ static void RasterizeTriangle(RasterContext& context, int thread_index, int num_
       bool c01 = C3 + DX31 * y1 - DY31 * x0 > 0;
       bool c11 = C3 + DX31 * y1 - DY31 * x1 > 0;
       int c = (c00 << 0) | (c10 << 1) | (c01 << 2) | (c11 << 3);
+#endif
 
       // Skip block when outside an edge
       if (a == 0x0 || b == 0x0 || c == 0x0)
