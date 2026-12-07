@@ -40,9 +40,7 @@ Measured on an Intel i9-12900KS, unthrottled. These were measured at an earlier 
 | F-Zero GX (fps, first 40 s) | 28.5 | 116.6 |
 | Zelda: Twilight Princess | 15.2 | 109.3 |
 | Star Wars Rogue Squadron II | 38.0 | 337.6 |
-| Super Mario Sunshine | 18.4 | 91.3 |
-
-Current build, single-core, window in front: Beyond Good & Evil's opening runs at about 89 fields/s and Prince of Persia: The Sands of Time at about 155.
+| Super Mario Sunshine | 18.4 | 91.3 
 
 Most games now run at or above full speed (60 fields/s) on a fast desktop CPU. Rendering scales with CPU cores. The emulated CPU and the GPU command processing still share one thread, so single-thread speed matters most in CPU-heavy games.
 
