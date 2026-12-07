@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstring>
 #include <memory>
+#include <mutex>
 #include <thread>
 #include <type_traits>
 #include <vector>
@@ -45,6 +46,8 @@
 #include "VideoBackends/Software/NativeVertexFormat.h"
 #include "VideoBackends/Software/SWBoundingBox.h"
 #include "VideoBackends/Software/SWEfbInterface.h"
+#include "VideoBackends/Software/SWFrontEnd.h"
+#include "VideoBackends/Software/SWGpuState.h"
 #include "VideoBackends/Software/Tev.h"
 #include "VideoBackends/Software/TextureSampler.h"
 #include "VideoCommon/BPFunctions.h"
@@ -54,6 +57,15 @@
 #include "VideoCommon/Statistics.h"
 #include "VideoCommon/VideoCommon.h"
 #include "VideoCommon/XFMemory.h"
+
+namespace SWGpuState
+{
+const XFMemory* g_xf = &xfmem;
+const BPMemory* g_bp = &bpmem;
+}  // namespace SWGpuState
+
+using SWGpuState::BP;
+using SWGpuState::XF;
 
 namespace Rasterizer
 {
@@ -429,7 +441,8 @@ public:
   void Stop();
   bool HasHelpers() const { return !m_threads.empty(); }
 
-  void StartChunks(ChunkFunc func, const void* context, u32 num_chunks);
+  // Returns false (and starts nothing) while another thread is using the helpers.
+  bool StartChunks(ChunkFunc func, const void* context, u32 num_chunks);
   void WaitForChunk(u32 chunk);
   void FinishChunks();
 
@@ -440,6 +453,9 @@ private:
 
   std::vector<std::thread> m_threads;
   std::atomic<bool> m_quit{false};
+  // Held by the thread using the helpers (the GPU thread or the front end thread), from
+  // StartChunks to FinishChunks.
+  std::mutex m_owner;
 
   // Generation of the current set of chunks; changed (and waited on) to start helpers.
   alignas(64) std::atomic<u32> m_gen{0};
@@ -482,8 +498,10 @@ void ChunkHelperPool::Stop()
   m_threads.clear();
 }
 
-void ChunkHelperPool::StartChunks(ChunkFunc func, const void* context, u32 num_chunks)
+bool ChunkHelperPool::StartChunks(ChunkFunc func, const void* context, u32 num_chunks)
 {
+  if (!m_owner.try_lock())
+    return false;
   if (num_chunks > m_done_capacity)
   {
     m_done_capacity = std::max(num_chunks, m_done_capacity * 2);
@@ -505,6 +523,7 @@ void ChunkHelperPool::StartChunks(ChunkFunc func, const void* context, u32 num_c
   m_gen.store(gen, std::memory_order_seq_cst);
   if (m_sleepers.load(std::memory_order_seq_cst) != 0)
     m_gen.notify_all();
+  return true;
 }
 
 bool ChunkHelperPool::RunNextChunk(u32 gen)
@@ -540,6 +559,7 @@ void ChunkHelperPool::FinishChunks()
   const u32 num_chunks = m_num_chunks.load(std::memory_order_relaxed);
   for (u32 chunk = 0; chunk < num_chunks; chunk++)
     WaitForChunk(chunk);
+  m_owner.unlock();
 }
 
 void ChunkHelperPool::HelperMain()
@@ -1138,6 +1158,7 @@ void Init()
 
 void Shutdown()
 {
+  SWFrontEnd::Drain();
   s_chunk_helpers.Stop();
   s_pool.Stop();
   TextureSampler::ClearCache();
@@ -1148,9 +1169,9 @@ bool HasChunkHelpers()
   return s_chunk_helpers.HasHelpers();
 }
 
-void StartChunks(ChunkFunc func, const void* context, u32 num_chunks)
+bool StartChunks(ChunkFunc func, const void* context, u32 num_chunks)
 {
-  s_chunk_helpers.StartChunks(func, context, num_chunks);
+  return s_chunk_helpers.HasHelpers() && s_chunk_helpers.StartChunks(func, context, num_chunks);
 }
 
 void WaitForChunk(u32 chunk)
@@ -1165,17 +1186,29 @@ void FinishChunks()
 
 void Sync()
 {
+  SWFrontEnd::Drain();
   s_pool.Sync();
 }
 
 void WaitForIdle()
 {
+  SWFrontEnd::Drain();
   s_pool.WaitForIdle();
 }
 
 bool HasUnmergedWork()
 {
-  return s_pool.HasUnmergedWork();
+  return SWFrontEnd::HasPendingWork() || s_pool.HasUnmergedWork();
+}
+
+u64 GetHostFloatControl()
+{
+  return GetFloatControl();
+}
+
+void SetHostFloatControl(u64 control)
+{
+  SetFloatControl(control);
 }
 
 // Whether, with the given GPU state, a pixel may read Tev or raster block state that it didn't set
@@ -1292,16 +1325,15 @@ static CarryMode GetCarryMode(const BPMemory& bp)
   return start_state ? CarryMode::StartState : CarryMode::None;
 }
 
-void BeginBatch()
+void PrepareBatch(BatchState& state, bool* snapshot_carry)
 {
   // The texture cache can only be trimmed while no queued batch refers to it.
   if (TextureSampler::NeedsEviction())
   {
+    SWFrontEnd::Drain();
     s_pool.Sync();
     TextureSampler::Evict();
   }
-
-  BatchState& state = s_pool.AllocateBatch();
 
   auto& pixel_shader_manager = Core::System::GetInstance().GetPixelShaderManager();
   std::memcpy(static_cast<void*>(&state.bp), &bpmem, sizeof(BPMemory));
@@ -1311,8 +1343,39 @@ void BeginBatch()
   const CarryMode carry_mode = GetCarryMode(state.bp);
   state.reads_carried_state = carry_mode == CarryMode::Ordered;
   TextureSampler::ResolveTextures(state);
+  *snapshot_carry = carry_mode == CarryMode::StartState;
+}
 
-  s_pool.SubmitBatch(carry_mode == CarryMode::StartState);
+// The scissor rectangles depend on BP and XF registers, which can't change during a batch.
+static void UpdateScissors(const BPMemory& bp)
+{
+  static bool s_valid = false;
+  static u32 s_tl, s_br, s_offset;
+  static Viewport s_viewport;
+  const Viewport& viewport = XF().viewport;
+  if (s_valid && s_tl == bp.scissorTL.hex && s_br == bp.scissorBR.hex &&
+      s_offset == bp.scissorOffset.hex &&
+      std::memcmp(&s_viewport, &viewport, sizeof(Viewport)) == 0)
+  {
+    return;
+  }
+  s_valid = true;
+  s_tl = bp.scissorTL.hex;
+  s_br = bp.scissorBR.hex;
+  s_offset = bp.scissorOffset.hex;
+  s_viewport = viewport;
+  auto scissor_result =
+      BPFunctions::ComputeScissorRects(bp.scissorTL, bp.scissorBR, bp.scissorOffset, viewport);
+  scissors = std::move(scissor_result.rectangles);
+}
+
+void BeginPreparedBatch(const BatchState& prepared, bool snapshot_carry)
+{
+  BatchState& state = s_pool.AllocateBatch();
+  std::memcpy(static_cast<void*>(&state), &prepared, sizeof(BatchState));
+  SWGpuState::g_bp = &state.bp;
+  UpdateScissors(state.bp);
+  s_pool.SubmitBatch(snapshot_carry);
 }
 
 void EndBatch()
@@ -1322,6 +1385,7 @@ void EndBatch()
 
 void QueueClear()
 {
+  SWFrontEnd::Drain();
   // Clears only depend on BP state, but go through the same queue as triangles.
   if (TextureSampler::NeedsEviction())
   {
@@ -1385,6 +1449,7 @@ static void RunJob(RasterContext& ctx, int band_index, int num_bands)
 
 void RunParallel(const std::function<void(int index, int count)>& func)
 {
+  SWFrontEnd::Drain();
   s_pool.Sync();
 
   BatchState& state = s_pool.AllocateBatch();
@@ -1429,9 +1494,7 @@ static void MergeThreadCounters(RasterContext& ctx)
 
 void ScissorChanged()
 {
-  auto scissor_result = BPFunctions::ComputeScissorRects(bpmem.scissorTL, bpmem.scissorBR,
-                                                         bpmem.scissorOffset, xfmem.viewport);
-  scissors = std::move(scissor_result.rectangles);
+  // The scissors are computed for each batch (see UpdateScissors).
 }
 
 // Returns approximation of log2(f) in s28.4
@@ -1706,7 +1769,7 @@ static Slope ComputeZSlope(const OutputVertexData* v0, const OutputVertexData* v
 void UpdateZSlope(const OutputVertexData* v0, const OutputVertexData* v1,
                   const OutputVertexData* v2, s32 x_off, s32 y_off)
 {
-  if (!bpmem.genMode.zfreeze)
+  if (!BP().genMode.zfreeze)
     ZSlope = ComputeZSlope(v0, v1, v2, x_off, y_off);
 }
 
@@ -1807,7 +1870,7 @@ static void FillTriangleJob(TriangleJob& job, const TriangleEdges& e, const Outp
                 1.0f / v2->projectedPosition.w};
   job.WSlope = Slope(w[0], w[1], w[2], ctx);
 
-  for (unsigned int i = 0; i < bpmem.genMode.numcolchans; i++)
+  for (unsigned int i = 0; i < BP().genMode.numcolchans; i++)
   {
     for (int comp = 0; comp < 4; comp++)
     {
@@ -1816,7 +1879,7 @@ static void FillTriangleJob(TriangleJob& job, const TriangleEdges& e, const Outp
     }
   }
 
-  for (unsigned int i = 0; i < bpmem.genMode.numtexgens; i++)
+  for (unsigned int i = 0; i < BP().genMode.numtexgens; i++)
   {
     job.TexSlopes[i][0] =
         Slope(v0->texCoords[i].x * w[0], v1->texCoords[i].x * w[1], v2->texCoords[i].x * w[2], ctx);
@@ -2038,7 +2101,7 @@ public:
               const OutputVertexData* v2) override
   {
     m_out.culled++;
-    SetZSlope(v0, v1, v2, bpmem.scissorOffset.x * 2, bpmem.scissorOffset.y * 2);
+    SetZSlope(v0, v1, v2, BP().scissorOffset.x * 2, BP().scissorOffset.y * 2);
   }
 
   void Clipped() override { m_out.clipped++; }
@@ -2089,9 +2152,9 @@ void DrawTriangleList(const OutputVertexData* vertices, u32 first_index, const u
 
   // Nothing changes zfreeze, the scissors or bpmem/xfmem until this returns, and ZSlope is only
   // written below (and only when zfreeze is off, in which case the helpers don't read it).
-  const bool zfreeze = bpmem.genMode.zfreeze;
+  const bool zfreeze = BP().genMode.zfreeze;
   const Slope frozen_zslope = ZSlope;
-  const size_t job_size = JobSize(bpmem.genMode.numtexgens);
+  const size_t job_size = JobSize(BP().genMode.numtexgens);
 
   const auto prepare_chunk = [&](u32 chunk) {
     if (!t_clip_context)
@@ -2116,11 +2179,14 @@ void DrawTriangleList(const OutputVertexData* vertices, u32 first_index, const u
       Clipper::ProcessTriangle(*t_clip_context, sink, &v[0], &v[1], &v[2]);
     }
   };
-  StartChunks(prepare_chunk, num_chunks);
+  const bool on_helpers = StartChunks(prepare_chunk, num_chunks);
 
   for (u32 chunk = 0; chunk < num_chunks; chunk++)
   {
-    WaitForChunk(chunk);
+    if (on_helpers)
+      WaitForChunk(chunk);
+    else
+      prepare_chunk(chunk);
     const PreparedChunk& out = s_prepared_chunks[chunk];
     const u32 first = chunk * TRIANGLES_PER_CHUNK;
     const u32 count = std::min(first + TRIANGLES_PER_CHUNK, num_triangles) - first;
@@ -2140,6 +2206,7 @@ void DrawTriangleList(const OutputVertexData* vertices, u32 first_index, const u
       ZSlope = out.zslope;
   }
 
-  FinishChunks();
+  if (on_helpers)
+    FinishChunks();
 }
 }  // namespace Rasterizer

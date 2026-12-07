@@ -47,6 +47,11 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include "VideoCommon/Statistics.h"
 #include "VideoCommon/XFMemory.h"
 
+#include "VideoBackends/Software/SWGpuState.h"
+
+using SWGpuState::BP;
+using SWGpuState::XF;
+
 namespace Clipper
 {
 enum
@@ -330,7 +335,7 @@ void ProcessTriangle(ClipContext& context, TriangleSink& sink, OutputVertexData*
 
   if (!backface)
   {
-    if (bpmem.genMode.cull_mode == CullMode::Back || bpmem.genMode.cull_mode == CullMode::All)
+    if (BP().genMode.cull_mode == CullMode::Back || BP().genMode.cull_mode == CullMode::All)
     {
       // cull frontfacing - we still need to update the slope for zfreeze
       PerspectiveDivide(v0);
@@ -342,7 +347,7 @@ void ProcessTriangle(ClipContext& context, TriangleSink& sink, OutputVertexData*
   }
   else
   {
-    if (bpmem.genMode.cull_mode == CullMode::Front || bpmem.genMode.cull_mode == CullMode::All)
+    if (BP().genMode.cull_mode == CullMode::Front || BP().genMode.cull_mode == CullMode::All)
     {
       // cull backfacing - we still need to update the slope for zfreeze
       PerspectiveDivide(v0);
@@ -378,7 +383,7 @@ void ProcessTriangle(ClipContext& context, TriangleSink& sink, OutputVertexData*
   // is a guardband (and with certain scissor configurations, things can show up in it)
   // Mario Party 8 in widescreen breaks without this: https://bugs.dolphin-emu.org/issues/12769
   bool skip_clipping = false;
-  if (xfmem.clipDisable.disable_clipping_detection)
+  if (XF().clipDisable.disable_clipping_detection)
   {
     // If any w coordinate is negative, then the perspective divide will flip coordinates, breaking
     // various assumptions (including backface).  So, we still need to do clipping in that case.
@@ -419,7 +424,7 @@ public:
   void Culled(const OutputVertexData* v0, const OutputVertexData* v1,
               const OutputVertexData* v2) override
   {
-    Rasterizer::UpdateZSlope(v0, v1, v2, bpmem.scissorOffset.x * 2, bpmem.scissorOffset.y * 2);
+    Rasterizer::UpdateZSlope(v0, v1, v2, BP().scissorOffset.x * 2, BP().scissorOffset.y * 2);
     INCSTAT(g_stats.this_frame.num_triangles_culled);
   }
   void Clipped() override { INCSTAT(g_stats.this_frame.num_triangles_clipped); }
@@ -441,7 +446,7 @@ void ProcessTriangle(OutputVertexData* v0, OutputVertexData* v1, OutputVertexDat
 static void CopyLineVertex(OutputVertexData* dst, const OutputVertexData* src, int px, int py,
                            bool apply_line_offset)
 {
-  const float line_half_width = bpmem.lineptwidth.linesize / 12.0f;
+  const float line_half_width = BP().lineptwidth.linesize / 12.0f;
 
   dst->projectedPosition = src->projectedPosition;
   dst->screenPosition.x = src->screenPosition.x + px * line_half_width;
@@ -453,14 +458,14 @@ static void CopyLineVertex(OutputVertexData* dst, const OutputVertexData* src, i
 
   dst->texCoords = src->texCoords;
 
-  if (apply_line_offset && LINE_PT_TEX_OFFSETS[bpmem.lineptwidth.lineoff] != 0)
+  if (apply_line_offset && LINE_PT_TEX_OFFSETS[BP().lineptwidth.lineoff] != 0)
   {
-    for (u32 coord_num = 0; coord_num < xfmem.numTexGen.numTexGens; coord_num++)
+    for (u32 coord_num = 0; coord_num < XF().numTexGen.numTexGens; coord_num++)
     {
-      if (bpmem.texcoords[coord_num].s.line_offset)
+      if (BP().texcoords[coord_num].s.line_offset)
       {
-        dst->texCoords[coord_num].x += (bpmem.texcoords[coord_num].s.scale_minus_1 + 1) *
-                                       LINE_PT_TEX_OFFSETS[bpmem.lineptwidth.lineoff];
+        dst->texCoords[coord_num].x += (BP().texcoords[coord_num].s.scale_minus_1 + 1) *
+                                       LINE_PT_TEX_OFFSETS[BP().lineptwidth.lineoff];
       }
     }
   }
@@ -521,7 +526,7 @@ void ProcessLine(OutputVertexData* lineV0, OutputVertexData* lineV1)
 
 static void CopyPointVertex(OutputVertexData* dst, const OutputVertexData* src, bool px, bool py)
 {
-  const float point_radius = bpmem.lineptwidth.pointsize / 12.0f;
+  const float point_radius = BP().lineptwidth.pointsize / 12.0f;
 
   dst->projectedPosition = src->projectedPosition;
   dst->screenPosition.x = src->screenPosition.x + (px ? 1 : -1) * point_radius;
@@ -533,12 +538,12 @@ static void CopyPointVertex(OutputVertexData* dst, const OutputVertexData* src, 
 
   dst->texCoords = src->texCoords;
 
-  const float point_offset = LINE_PT_TEX_OFFSETS[bpmem.lineptwidth.pointoff];
+  const float point_offset = LINE_PT_TEX_OFFSETS[BP().lineptwidth.pointoff];
   if (point_offset != 0)
   {
-    for (u32 coord_num = 0; coord_num < xfmem.numTexGen.numTexGens; coord_num++)
+    for (u32 coord_num = 0; coord_num < XF().numTexGen.numTexGens; coord_num++)
     {
-      const auto coord_info = bpmem.texcoords[coord_num];
+      const auto coord_info = BP().texcoords[coord_num];
       if (coord_info.s.point_offset)
       {
         if (px)
@@ -594,7 +599,7 @@ bool IsBackface(const OutputVertexData* v0, const OutputVertexData* v1, const Ou
   // Jimmie Johnson's Anything with an Engine has a positive viewport, while other games have a
   // negative viewport.  The positive viewport does not require vertices to be vertically mirrored,
   // but the backface test does need to be inverted for things to be drawn.
-  if (xfmem.viewport.ht > 0)
+  if (XF().viewport.ht > 0)
     backface = !backface;
 
   return backface;
@@ -606,8 +611,8 @@ void PerspectiveDivide(OutputVertexData* vertex)
   Common::Vec3& screen = vertex->screenPosition;
 
   float wInverse = 1.0f / projected.w;
-  screen.x = projected.x * wInverse * xfmem.viewport.wd + xfmem.viewport.xOrig;
-  screen.y = projected.y * wInverse * xfmem.viewport.ht + xfmem.viewport.yOrig;
-  screen.z = projected.z * wInverse * xfmem.viewport.zRange + xfmem.viewport.farZ;
+  screen.x = projected.x * wInverse * XF().viewport.wd + XF().viewport.xOrig;
+  screen.y = projected.y * wInverse * XF().viewport.ht + XF().viewport.yOrig;
+  screen.z = projected.z * wInverse * XF().viewport.zRange + XF().viewport.farZ;
 }
 }  // namespace Clipper

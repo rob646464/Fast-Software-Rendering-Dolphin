@@ -52,8 +52,15 @@ protected:
       TexDecoder_DecodeXFB(dst + size_t(first) * width * sizeof(u32), src + size_t(first) * stride,
                            width, rows, stride);
     };
-    Rasterizer::StartChunks(decode_chunk, num_chunks);
-    Rasterizer::FinishChunks();
+    if (Rasterizer::StartChunks(decode_chunk, num_chunks))
+    {
+      Rasterizer::FinishChunks();
+    }
+    else
+    {
+      for (u32 chunk = 0; chunk < num_chunks; chunk++)
+        decode_chunk(chunk);
+    }
   }
 };
 

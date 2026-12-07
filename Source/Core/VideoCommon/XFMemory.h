@@ -464,6 +464,11 @@ static_assert(sizeof(XFMemory) == sizeof(u32) * XFMEM_REGISTERS_END);
 
 extern XFMemory xfmem;
 
+// Called after words of xfmem were written (address and count in words; count ~0u: all of it
+// may have changed), for backends that keep a copy of it. Set by the backend, or nullptr.
+using XFWriteCallback = void (*)(u32 address, u32 count);
+extern XFWriteCallback g_xf_write_callback;
+
 void LoadXFReg(u16 base_address, u8 transfer_size, const u8* data);
 void LoadIndexedXF(CPArray array, u32 index, u16 address, u8 size);
 void PreprocessIndexedXF(CPArray array, u32 index, u16 address, u8 size);

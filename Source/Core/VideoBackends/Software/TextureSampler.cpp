@@ -303,8 +303,15 @@ XXH128_hash_t HashImage(std::span<const u8> image, bool on_gpu_thread)
     chunk_hashes[chunk] =
         XXH3_128bits(image.data() + first, std::min(chunk_size, image.size() - first));
   };
-  Rasterizer::StartChunks(hash_chunk, num_chunks);
-  Rasterizer::FinishChunks();
+  if (Rasterizer::StartChunks(hash_chunk, num_chunks))
+  {
+    Rasterizer::FinishChunks();
+  }
+  else
+  {
+    for (u32 chunk = 0; chunk < num_chunks; chunk++)
+      hash_chunk(chunk);
+  }
   return XXH3_128bits(chunk_hashes.data(), num_chunks * sizeof(XXH128_hash_t));
 }
 
@@ -396,9 +403,8 @@ const DecodedLevel* LookupLevel(const BPMemory& bp, u8 texmap, s32 mip, bool on_
     };
     const u32 num_chunks = static_cast<u32>((height + ROWS_PER_CHUNK - 1) / ROWS_PER_CHUNK);
     if (on_gpu_thread && num_chunks > 1 && width * height >= 4096 &&
-        Rasterizer::HasChunkHelpers())
+        Rasterizer::StartChunks(decode_rows, num_chunks))
     {
-      Rasterizer::StartChunks(decode_rows, num_chunks);
       Rasterizer::FinishChunks();
     }
     else

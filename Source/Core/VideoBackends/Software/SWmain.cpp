@@ -21,6 +21,7 @@
 #include "VideoBackends/Software/Rasterizer.h"
 #include "VideoBackends/Software/SWBoundingBox.h"
 #include "VideoBackends/Software/SWEfbInterface.h"
+#include "VideoBackends/Software/SWFrontEnd.h"
 #include "VideoBackends/Software/SWGfx.h"
 #include "VideoBackends/Software/SWVertexLoader.h"
 #include "VideoBackends/Software/TextureCache.h"
@@ -119,13 +120,22 @@ bool VideoSoftware::Initialize(const WindowSystemInfo& wsi)
   Clipper::Init();
   Rasterizer::Init();
 
-  return InitializeShared(std::move(gfx), std::make_unique<SWVertexLoader>(),
-                          std::make_unique<PerfQuery>(), std::make_unique<SWBoundingBox>(),
-                          std::make_unique<SWEFBInterface>(), std::make_unique<TextureCache>());
+  if (!InitializeShared(std::move(gfx), std::make_unique<SWVertexLoader>(),
+                        std::make_unique<PerfQuery>(), std::make_unique<SWBoundingBox>(),
+                        std::make_unique<SWEFBInterface>(), std::make_unique<TextureCache>()))
+  {
+    return false;
+  }
+
+  SWFrontEnd::Init([](const SWFrontEnd::DrawInfo& info, const u8* vertices, const u16* indices) {
+    static_cast<SWVertexLoader*>(g_vertex_manager.get())->DrawPrepared(info, vertices, indices);
+  });
+  return true;
 }
 
 void VideoSoftware::Shutdown()
 {
+  SWFrontEnd::Shutdown();
   Rasterizer::Shutdown();
   ShutdownShared();
 

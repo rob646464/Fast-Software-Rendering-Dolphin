@@ -7,6 +7,7 @@
 
 #include "Common/CommonTypes.h"
 
+struct BatchState;
 struct OutputVertexData;
 
 namespace Rasterizer
@@ -14,10 +15,18 @@ namespace Rasterizer
 void Init();
 void Shutdown();
 
-// All triangles drawn between BeginBatch and EndBatch share the same GPU state. Rasterization may
-// happen on other threads, but is always complete once EndBatch returns.
-void BeginBatch();
+// A batch is started in two steps. On the GPU thread, PrepareBatch captures the current GPU state
+// (and resolves the textures it samples, which reads emulated memory) into state. Then, on the
+// thread that draws the batch (the front end thread, see SWFrontEnd.h, or the GPU thread),
+// BeginPreparedBatch starts the batch with it. All triangles drawn between BeginPreparedBatch and
+// EndBatch share that state. Rasterization may happen on other threads.
+void PrepareBatch(BatchState& state, bool* snapshot_carry);
+void BeginPreparedBatch(const BatchState& state, bool snapshot_carry);
 void EndBatch();
+
+// The host floating-point control state of the current thread (see BatchState::float_control).
+u64 GetHostFloatControl();
+void SetHostFloatControl(u64 control);
 
 // Queues clearing the EFB copy source rectangle with the current clear color and depth.
 void QueueClear();
@@ -26,23 +35,26 @@ void QueueClear();
 // rasterizer threads, and waits for it to finish. Must be called on the GPU thread.
 void RunParallel(const std::function<void(int index, int count)>& func);
 
-// Helper threads for GPU-thread work that splits into independent chunks (transforming vertices),
-// separate from the rasterizer threads so that the work doesn't wait behind queued rasterization.
-// Must be called on the GPU thread.
+// Helper threads for work that splits into independent chunks (transforming vertices), separate
+// from the rasterizer threads so that the work doesn't wait behind queued rasterization. One
+// thread (the GPU thread or the front end thread) can use them at a time.
 //
 // Whether there are helper threads (otherwise, don't bother splitting work into chunks).
 bool HasChunkHelpers();
 // Starts running func(chunk) for every chunk in [0, num_chunks) on the helper threads, which
 // claim chunks in order. func is not copied, so it must stay valid until FinishChunks returns.
+// Returns false, without running anything, if there are no helpers or another thread is using
+// them; the caller then does the work itself (and doesn't call WaitForChunk or FinishChunks).
 using ChunkFunc = void (*)(const void* context, u32 chunk);
-void StartChunks(ChunkFunc func, const void* context, u32 num_chunks);
+bool StartChunks(ChunkFunc func, const void* context, u32 num_chunks);
 // Same for a callable object such as a lambda. It is taken by lvalue reference so that a temporary
 // (which would be destroyed while the helpers still use it) can't be passed.
 template <typename F>
-void StartChunks(F& func, u32 num_chunks)
+bool StartChunks(F& func, u32 num_chunks)
 {
-  StartChunks([](const void* context, u32 chunk) { (*static_cast<const F*>(context))(chunk); },
-              &func, num_chunks);
+  return StartChunks(
+      [](const void* context, u32 chunk) { (*static_cast<const F*>(context))(chunk); }, &func,
+      num_chunks);
 }
 // Waits until the given chunk has run, running unclaimed chunks on this thread meanwhile.
 void WaitForChunk(u32 chunk);
@@ -65,8 +77,8 @@ void DrawTriangleFrontFace(const OutputVertexData* v0, const OutputVertexData* v
 
 // Draws the triangles of a triangle list (triangle t has the vertices
 // vertices[indices[3 * t + k] - first_index]), with the same results as passing each one to
-// Clipper::ProcessTriangle, but clipping and setting them up on the helper threads (see
-// StartChunks). Must be called on the GPU thread, with helper threads.
+// Clipper::ProcessTriangle, but clipping and setting them up on the helper threads when they're
+// free (see StartChunks). Must be called on the thread drawing the batch.
 void DrawTriangleList(const OutputVertexData* vertices, u32 first_index, const u16* indices,
                       u32 num_triangles);
 

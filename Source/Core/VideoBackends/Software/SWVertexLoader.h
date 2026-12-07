@@ -10,6 +10,7 @@
 #include "Common/CommonTypes.h"
 
 #include "VideoBackends/Software/NativeVertexFormat.h"
+#include "VideoBackends/Software/SWFrontEnd.h"
 #include "VideoBackends/Software/SetupUnit.h"
 
 #include "VideoBackends/OGL/OGLVertexManager.h"
@@ -24,6 +25,9 @@ public:
 
   DataReader PrepareForAdditionalData(OpcodeDecoder::Primitive primitive, u32 count, u32 stride,
                                       bool cullall) override;
+
+  // Draws a batch that DrawCurrentBatch prepared (see SWFrontEnd).
+  void DrawPrepared(const SWFrontEnd::DrawInfo& info, const u8* vertices, const u16* indices);
 
   void UploadUtilityVertices(const void* vertices, u32 vertex_stride, u32 num_vertices,
                              const u16* indices, u32 num_indices, u32* out_base_vertex,
@@ -48,6 +52,13 @@ protected:
                   OutputVertexData* output);
   void SetFormat(InputVertexData& vertex) const;
   void ParseVertex(InputVertexData& vertex, const PortableVertexDeclaration& vdec, int index);
+
+  // The batch being drawn (see DrawPrepared).
+  const u8* m_exec_vertices = nullptr;
+  u32 m_exec_vertex_bytes = 0;
+  const u16* m_exec_indices = nullptr;
+  const std::array<std::array<float, 4>, 3>* m_exec_normals = nullptr;
+  OpcodeDecoder::Primitive m_exec_primitive{};
 
   InputVertexData m_vertex{};
   SetupUnit m_setup_unit;

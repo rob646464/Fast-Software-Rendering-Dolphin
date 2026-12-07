@@ -22,6 +22,8 @@
 #include "VideoCommon/XFMemory.h"
 #include "VideoCommon/XFStateManager.h"
 
+XFWriteCallback g_xf_write_callback = nullptr;
+
 static void XFMemWritten(XFStateManager& xf_state_manager, u32 transferSize, u32 baseAddress)
 {
   g_vertex_manager->Flush();
@@ -238,6 +240,8 @@ void LoadXFReg(u16 base_address, u8 transfer_size, const u8* data)
       ((u32*)&xfmem)[xf_mem_base + i] = Common::swap32(data);
       data += 4;
     }
+    if (g_xf_write_callback)
+      g_xf_write_callback(xf_mem_base, xf_mem_transfer_size);
   }
 
   // write to XF regs
@@ -252,6 +256,8 @@ void LoadXFReg(u16 base_address, u8 transfer_size, const u8* data)
 
       data += 4;
     }
+    if (g_xf_write_callback && end_address > base_address)
+      g_xf_write_callback(base_address, end_address - base_address);
   }
 }
 
@@ -292,6 +298,8 @@ void LoadIndexedXF(CPArray array, u32 index, u16 address, u8 size)
   {
     for (u32 i = 0; i < size; ++i)
       currData[i] = Common::swap32(newData[i]);
+    if (g_xf_write_callback)
+      g_xf_write_callback(address, size);
   }
 }
 

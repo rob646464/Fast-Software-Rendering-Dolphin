@@ -53,6 +53,9 @@ void VideoCommon_DoState(PointerWrap& p)
   // XF Memory
   p.Do(xfmem);
   p.DoMarker("XF Memory");
+  // Lets a backend that keeps a copy of xfmem catch up (and finish queued work).
+  if (g_xf_write_callback)
+    g_xf_write_callback(0, ~0u);
 
   // Texture decoder
   p.DoArray(s_tex_mem);
