@@ -15,6 +15,7 @@ Dolphin's original software renderer is the reference for how the GameCube/Wii G
 
 - **Software renderer only.** The hardware backends (Direct3D, Vulkan, OpenGL rendering, Metal) are removed. OpenGL is still used to put the finished frames on screen, so post-processing shaders (CRT filters and so on) keep working.
 - **Its own look.** A dark purple theme is the default (it's "(Shark Purple)" under Config > Interface > Style, next to Dolphin's styles).
+- **CRT shaders instead of Dolphin's filters.** Four CRT post-processing shaders come built in, one per video connection: RF, Composite, S-Video and RGB (Graphics > Enhancements > Post-Processing Effect). Dolphin's other post-processing filters are removed.
 - **No analytics or auto-updates.** Shark never sends usage data, and it doesn't check Dolphin's update server (that would replace it with an official Dolphin build).
 - **Single-core only.** Dual-core mode trades accuracy for speed, so it's gone, along with the options that only apply to the hardware backends.
 - **Much faster software rendering**, through host-side optimizations that don't change any emulated behavior:

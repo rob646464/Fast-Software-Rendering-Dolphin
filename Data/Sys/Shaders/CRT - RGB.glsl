@@ -1,0 +1,908 @@
+/*
+[configuration]
+
+[OptionRangeInteger]
+GUIName = Tube: 0 aperture grille, 1 slot mask, 2 shadow mask, 3 consumer TV
+OptionName = TUBE
+MinValue = 0
+MaxValue = 3
+StepAmount = 1
+DefaultValue = 0
+
+[OptionRangeInteger]
+GUIName = Scanlines: 0 = 480 progressive, 1 = 240 double strike, 2 = 480i fields
+OptionName = SCANLINES
+MinValue = 0
+MaxValue = 2
+StepAmount = 1
+DefaultValue = 0
+
+[OptionRangeInteger]
+GUIName = Picture lines (480 for NTSC / 60 Hz games, 574-576 for PAL)
+OptionName = PICTURE_LINES
+MinValue = 400
+MaxValue = 600
+StepAmount = 1
+DefaultValue = 480
+
+[OptionBool]
+GUIName = Real-time fields (480i alternation, dot crawl, RF noise at 59.94 Hz)
+OptionName = FIELD_CLOCK
+DefaultValue = true
+
+[OptionRangeInteger]
+GUIName = Glow quality (smoothness of the haze): 0 low, 1 medium, 2 high
+OptionName = GLOW_QUALITY
+MinValue = 0
+MaxValue = 2
+StepAmount = 1
+DefaultValue = 1
+
+[OptionBool]
+GUIName = Custom tube (use the values below instead of the Tube preset)
+OptionName = CUSTOM_TUBE
+DefaultValue = false
+
+[OptionRangeFloat]
+GUIName = Min beam width (dark lines, fraction of the line spacing)
+OptionName = BEAM_MIN
+DependentOption = CUSTOM_TUBE
+MinValue = 0.05
+MaxValue = 0.6
+StepAmount = 0.01
+DefaultValue = 0.2
+
+[OptionRangeFloat]
+GUIName = Max beam width (bright lines bloom wider)
+OptionName = BEAM_MAX
+DependentOption = CUSTOM_TUBE
+MinValue = 0.05
+MaxValue = 0.8
+StepAmount = 0.01
+DefaultValue = 0.36
+
+[OptionRangeFloat]
+GUIName = Beam width response
+OptionName = BEAM_POW
+DependentOption = CUSTOM_TUBE
+MinValue = 0.1
+MaxValue = 4
+StepAmount = 0.05
+DefaultValue = 0.6
+
+[OptionRangeFloat]
+GUIName = Min beam shape (2 gaussian, higher flatter)
+OptionName = SHAPE_MIN
+DependentOption = CUSTOM_TUBE
+MinValue = 2
+MaxValue = 8
+StepAmount = 0.1
+DefaultValue = 2
+
+[OptionRangeFloat]
+GUIName = Max beam shape (full brightness)
+OptionName = SHAPE_MAX
+DependentOption = CUSTOM_TUBE
+MinValue = 2
+MaxValue = 8
+StepAmount = 0.1
+DefaultValue = 3
+
+[OptionRangeFloat]
+GUIName = Beam shape response
+OptionName = SHAPE_POW
+DependentOption = CUSTOM_TUBE
+MinValue = 0.1
+MaxValue = 4
+StepAmount = 0.05
+DefaultValue = 0.5
+
+[OptionRangeFloat]
+GUIName = Horizontal softness (game pixels)
+OptionName = HSOFT
+DependentOption = CUSTOM_TUBE
+MinValue = 0
+MaxValue = 1.2
+StepAmount = 0.05
+DefaultValue = 0.45
+
+[OptionRangeInteger]
+GUIName = Mask type: 0 aperture grille, 1 slot mask, 2 shadow mask, 3 none
+OptionName = MASK_TYPE
+DependentOption = CUSTOM_TUBE
+MinValue = 0
+MaxValue = 3
+StepAmount = 1
+DefaultValue = 0
+
+[OptionRangeFloat]
+GUIName = Mask size (screen pixels per RGB triad)
+OptionName = MASK_SIZE
+DependentOption = CUSTOM_TUBE
+MinValue = 1
+MaxValue = 12
+StepAmount = 0.5
+DefaultValue = 3
+
+[OptionRangeFloat]
+GUIName = Mask strength
+OptionName = MASK_STRENGTH
+DependentOption = CUSTOM_TUBE
+MinValue = 0
+MaxValue = 1
+StepAmount = 0.01
+DefaultValue = 0.75
+
+[OptionRangeFloat]
+GUIName = Halation (glow inside the glass)
+OptionName = HALATION
+DependentOption = CUSTOM_TUBE
+MinValue = 0
+MaxValue = 0.5
+StepAmount = 0.005
+DefaultValue = 0.04
+
+[OptionRangeFloat]
+GUIName = Diffusion (wide haze)
+OptionName = DIFFUSION
+DependentOption = CUSTOM_TUBE
+MinValue = 0
+MaxValue = 0.5
+StepAmount = 0.005
+DefaultValue = 0.06
+
+[OptionRangeFloat]
+GUIName = Bloom (glow around bright parts)
+OptionName = BLOOM
+DependentOption = CUSTOM_TUBE
+MinValue = 0
+MaxValue = 1
+StepAmount = 0.01
+DefaultValue = 0.15
+
+[OptionRangeFloat]
+GUIName = Brightness boost
+OptionName = BRIGHTNESS
+DependentOption = CUSTOM_TUBE
+MinValue = 0.5
+MaxValue = 3
+StepAmount = 0.01
+DefaultValue = 1.2
+
+[OptionRangeFloat]
+GUIName = Red beam offset x (game pixels)
+OptionName = CONV_RED_X
+DependentOption = CUSTOM_TUBE
+MinValue = -2
+MaxValue = 2
+StepAmount = 0.05
+DefaultValue = 0
+
+[OptionRangeFloat]
+GUIName = Red beam offset y (lines)
+OptionName = CONV_RED_Y
+DependentOption = CUSTOM_TUBE
+MinValue = -2
+MaxValue = 2
+StepAmount = 0.05
+DefaultValue = 0
+
+[OptionRangeFloat]
+GUIName = Green beam offset x (game pixels)
+OptionName = CONV_GREEN_X
+DependentOption = CUSTOM_TUBE
+MinValue = -2
+MaxValue = 2
+StepAmount = 0.05
+DefaultValue = 0
+
+[OptionRangeFloat]
+GUIName = Green beam offset y (lines)
+OptionName = CONV_GREEN_Y
+DependentOption = CUSTOM_TUBE
+MinValue = -2
+MaxValue = 2
+StepAmount = 0.05
+DefaultValue = 0
+
+[OptionRangeFloat]
+GUIName = Blue beam offset x (game pixels)
+OptionName = CONV_BLUE_X
+DependentOption = CUSTOM_TUBE
+MinValue = -2
+MaxValue = 2
+StepAmount = 0.05
+DefaultValue = 0
+
+[OptionRangeFloat]
+GUIName = Blue beam offset y (lines)
+OptionName = CONV_BLUE_Y
+DependentOption = CUSTOM_TUBE
+MinValue = -2
+MaxValue = 2
+StepAmount = 0.05
+DefaultValue = 0
+
+[OptionRangeFloat]
+GUIName = CRT gamma (the tube)
+OptionName = GAMMA_IN
+DependentOption = CUSTOM_TUBE
+MinValue = 1.8
+MaxValue = 3
+StepAmount = 0.05
+DefaultValue = 2.4
+
+[OptionRangeFloat]
+GUIName = Display gamma (your monitor)
+OptionName = GAMMA_OUT
+DependentOption = CUSTOM_TUBE
+MinValue = 1.8
+MaxValue = 3
+StepAmount = 0.05
+DefaultValue = 2.2
+
+[OptionRangeFloat]
+GUIName = Curvature (0 flat)
+OptionName = CURVATURE
+DependentOption = CUSTOM_TUBE
+MinValue = 0
+MaxValue = 0.3
+StepAmount = 0.005
+DefaultValue = 0
+
+[OptionRangeFloat]
+GUIName = Corner radius
+OptionName = CORNER
+DependentOption = CUSTOM_TUBE
+MinValue = 0
+MaxValue = 0.2
+StepAmount = 0.005
+DefaultValue = 0.02
+
+[/configuration]
+*/
+
+// CRT - RGB: the CRT filter of Luigi's Mansion Recompiled / Animal Crossing City Folk
+// Recompiled (src/recomp/crt.cpp) as a Dolphin post-processing shader. Our own implementation of the
+// usual CRT model, no code from other CRT shaders: the picture is resampled to the scanline grid of
+// a 480-line NTSC set (optionally sent through an S-Video / composite / RF signal path at 4 x the
+// colour subcarrier), each line drawn as an electron beam whose width and profile depend on its
+// brightness, seen through a phosphor mask in screen pixels, with halation / diffusion glow and
+// screen curvature.
+//
+// Dolphin runs one pass, so each output pixel computes the lines it needs: the NTSC chain (encoder
+// band limits, RF tuner, notch / comb Y/C separation, demodulation, TV luma / chroma filters) is
+// linear, and with the chroma of every input sample rotated by its carrier phase it collapses into
+// fixed kernels (generated from LM's filter design by make_shaders.py; the constants below). The
+// column / horizontal-spot stage reproduces LM's crt_linearize + crt_hsoft passes exactly.
+// Generated file: edit generator/make_shaders.py and generator/template.py instead.
+
+#define CRT_SIGNAL 0
+
+// Kernel tables: const arrays on OpenGL (constant memory). Direct3D and Vulkan compile through
+// SPIR-V, where a dynamically indexed const array is copied for every access (minutes of shader
+// compilation): plain global arrays there.
+#if defined(API_D3D) || defined(API_VULKAN)
+#define CRT_ARR
+#else
+#define CRT_ARR const
+#endif
+#define CRT_RMAX 2
+
+// ---------------------------------------------------------------------------------------------
+// Parameters (LM's tube presets, crt.cpp applyPreset; derived values per pixel)
+// ---------------------------------------------------------------------------------------------
+float g_bmin, g_bmax, g_bpow, g_smin, g_smax, g_spow, g_hsoft;
+int g_mtype;
+float g_msize, g_mstr, g_halation, g_diffusion, g_bloom, g_bright;
+vec2 g_cr, g_cg, g_cb;
+float g_gin, g_gout, g_curv, g_corner;
+
+int g_lines;        // rows of the scanline grid (480, or 240 with double strike)
+bool g_half;        // 240-line mode (double strike timing, half the columns)
+float g_wc;         // columns across the picture (game pixels; LM's line texture width)
+float g_ws;         // 4fsc samples across the picture (679 per 4:3 width)
+int g_wsi;
+int g_comb_step;    // comb filter: previous line of the same field
+int g_field;        // 59.94 Hz field counter (real time)
+vec2 g_src_px;      // source texels across the picture
+float g_hs_w[CRT_RMAX + 1];  // horizontal spot (LM crt_hsoft) weights, normalized
+float g_sig_gain, g_sig_black;
+float g_noise, g_interf, g_interf_phase, g_hum, g_hum_phase, g_ghost;
+int g_ghost_d;
+bool g_e_two;       // encoder input: two taps per sample
+vec2 g_e_off;
+
+void crt_params()
+{
+  g_bmin = 0.20; g_bmax = 0.36; g_bpow = 0.6;
+  g_smin = 2.0; g_smax = 3.0; g_spow = 0.5;
+  g_hsoft = 0.45;
+  g_mtype = 0; g_msize = 3.0; g_mstr = 0.75;
+  g_halation = 0.04; g_diffusion = 0.06; g_bloom = 0.15; g_bright = 1.2;
+  g_cr = vec2(0.0); g_cg = vec2(0.0); g_cb = vec2(0.0);
+  g_gin = 2.4; g_gout = 2.2; g_curv = 0.0; g_corner = 0.02;
+  int tube = GetOption(TUBE);
+  if (OptionEnabled(CUSTOM_TUBE))
+  {
+    g_bmin = GetOption(BEAM_MIN); g_bmax = GetOption(BEAM_MAX); g_bpow = GetOption(BEAM_POW);
+    g_smin = GetOption(SHAPE_MIN); g_smax = GetOption(SHAPE_MAX); g_spow = GetOption(SHAPE_POW);
+    g_hsoft = GetOption(HSOFT);
+    g_mtype = GetOption(MASK_TYPE); g_msize = GetOption(MASK_SIZE); g_mstr = GetOption(MASK_STRENGTH);
+    g_halation = GetOption(HALATION); g_diffusion = GetOption(DIFFUSION); g_bloom = GetOption(BLOOM);
+    g_bright = GetOption(BRIGHTNESS);
+    g_cr = vec2(GetOption(CONV_RED_X), GetOption(CONV_RED_Y));
+    g_cg = vec2(GetOption(CONV_GREEN_X), GetOption(CONV_GREEN_Y));
+    g_cb = vec2(GetOption(CONV_BLUE_X), GetOption(CONV_BLUE_Y));
+    g_gin = GetOption(GAMMA_IN); g_gout = GetOption(GAMMA_OUT);
+    g_curv = GetOption(CURVATURE); g_corner = GetOption(CORNER);
+  }
+  else if (tube == 1)  // slot mask
+  {
+    g_bmin = 0.22; g_bmax = 0.40; g_smax = 3.5;
+    g_mtype = 1; g_msize = 4.0; g_mstr = 0.7;
+    g_halation = 0.05; g_diffusion = 0.07;
+    g_curv = 0.03; g_corner = 0.03; g_bright = 1.3;
+  }
+  else if (tube == 2)  // shadow mask
+  {
+    g_bmin = 0.26; g_bmax = 0.44; g_smax = 2.6; g_hsoft = 0.6;
+    g_mtype = 2; g_msize = 4.0; g_mstr = 0.6;
+    g_halation = 0.06; g_diffusion = 0.08; g_bloom = 0.2;
+    g_curv = 0.04; g_corner = 0.04; g_bright = 1.3;
+  }
+  else if (tube == 3)  // consumer TV
+  {
+    g_bmin = 0.30; g_bmax = 0.48; g_smin = 2.0; g_smax = 2.4; g_hsoft = 0.9;
+    g_mtype = 2; g_msize = 5.0; g_mstr = 0.45;
+    g_halation = 0.10; g_diffusion = 0.12; g_bloom = 0.25;
+    g_cr = vec2(0.35, 0.10); g_cb = vec2(-0.35, -0.05);
+    g_curv = 0.08; g_corner = 0.06; g_bright = 1.25;
+  }
+  g_bmax = max(g_bmax, g_bmin);
+  g_smax = max(g_smax, g_smin);
+  if (g_mtype == 3)
+    g_mstr = 0.0;
+
+  // Horizontal spot (LM crt_hsoft): gaussian over columns, radius ceil(2.5 sigma) (kept <= RMAX).
+  int r = int(clamp(ceil(g_hsoft * 2.5), 1.0, float(CRT_RMAX)));
+  float sum = 0.0;
+  for (int k = 0; k <= CRT_RMAX; k++)
+  {
+    float w = 0.0;
+    if (g_hsoft < 0.05)
+      w = k == 0 ? 1.0 : 0.0;
+    else if (k <= r)
+      w = exp(-0.5 * float(k * k) / (g_hsoft * g_hsoft));
+    g_hs_w[k] = w;
+    sum += k == 0 ? w : 2.0 * w;
+  }
+  for (int k = 0; k <= CRT_RMAX; k++)
+    g_hs_w[k] /= sum;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Source picture (Dolphin's source rectangle). Values are gamma encoded, as the console sends them.
+// ---------------------------------------------------------------------------------------------
+vec3 crt_src(vec2 uv)
+{
+  vec2 h = 0.5 / g_src_px;
+  uv = clamp(uv, h, vec2(1.0) - h);
+  // textureLod: no implicit derivatives, so the loops stay loops on every backend.
+  return textureLod(samp0, vec3(src_rect.xy + src_rect.zw * uv, GetLayer()), 0.0).rgb;
+}
+
+vec3 crt_lin(vec3 c)
+{
+  return pow(max(c, vec3(1e-6)), vec3(g_gin));
+}
+
+uint crt_hash3(uint a, uint b, uint c)
+{
+  uint h = (a * 0x8da6b343u) ^ (b * 0xd8163841u) ^ (c * 0xcb1ab31fu);
+  h ^= h >> 16u;
+  h *= 0x7feb352du;
+  h ^= h >> 15u;
+  h *= 0x846ca68bu;
+  h ^= h >> 16u;
+  return h;
+}
+float crt_rnd(uint h) { return float(h >> 8u) / 16777216.0; }
+
+// Picks among the three hsoft columns cA, cA + 1, cA + 2 the pair around each gun's position and
+// interpolates (LM: bilinear read of the crt_hsoft texture).
+vec3 crt_bilerp_guns(vec3 X, int cA, vec3 H0, vec3 H1, vec3 H2)
+{
+  vec3 r;
+  for (int g = 0; g < 3; g++)
+  {
+    float x = X[g] - 0.5;
+    float c0 = floor(x);
+    float fr = x - c0;
+    bool second = int(c0) > cA;
+    float a = second ? H1[g] : H0[g];
+    float b = second ? H2[g] : H1[g];
+    r[g] = mix(a, b, fr);
+  }
+  return r;
+}
+
+#if CRT_SIGNAL == 0
+// ---------------------------------------------------------------------------------------------
+// RGB: LM crt_linearize: the picture averaged over each column x line cell, in linear light.
+// ---------------------------------------------------------------------------------------------
+vec3 crt_column(int c, int row)
+{
+  c = clamp(c, 0, int(g_wc) - 1);
+  vec2 cell = vec2(g_wc, float(g_lines));
+  vec2 band = g_src_px / cell;
+  ivec2 n = ivec2(clamp(ceil(band * 0.5), vec2(1.0), vec2(2.0)));
+  vec3 acc = vec3(0.0);
+  for (int j = 0; j < 2; j++)
+  {
+    for (int i = 0; i < 2; i++)
+    {
+      if (i < n.x && j < n.y)
+      {
+        vec2 o = (vec2(float(i), float(j)) + 0.5) / vec2(n);
+        acc += crt_lin(crt_src((vec2(float(c), float(row)) + o) / cell));
+      }
+    }
+  }
+  return acc / float(n.x * n.y);
+}
+#else
+// ---------------------------------------------------------------------------------------------
+// Signal path (S-Video / composite / RF), see the header. Samples at 4fsc, one row per scanline.
+// ---------------------------------------------------------------------------------------------
+vec3 crt_rgb_to_yiq(vec3 c)
+{
+  return vec3(dot(c, vec3(0.299, 0.587, 0.114)), dot(c, vec3(0.5959, -0.2746, -0.3213)),
+              dot(c, vec3(0.2115, -0.5227, 0.3112)));
+}
+
+// Decoded Y'IQ -> R'G'B', clamped (LM ntsc_decode output).
+vec3 crt_decode(float y, vec2 iq)
+{
+  return clamp(vec3(y + 0.9563 * iq.x + 0.6210 * iq.y, y - 0.2721 * iq.x - 0.6474 * iq.y,
+                    y - 1.1070 * iq.x + 1.7046 * iq.y), vec3(0.0), vec3(1.0));
+}
+
+// Subcarrier phase of a row in quarter cycles (LM row_quarter). 480 rows: 480i timing, the rows of
+// one field alternate by 180 degrees, the fields are a quarter cycle apart and move every field (dot
+// crawl, repeating after 4 fields). 240 rows: 263-line double strike, +180 degrees per line and field.
+int crt_row_quarter(int row)
+{
+  int k = g_field & 3;
+  if (!g_half)
+  {
+    int f = ((k & 1) == (row & 1)) ? k : k - 1;
+    return (f + 2 * (row >> 1)) & 3;
+  }
+  return (2 * row + 2 * k) & 3;
+}
+
+// Past the line ends, the nearest sample with the same carrier phase (LM fold4). Branch free.
+int crt_fold4(int x)
+{
+  int lo = x + (((3 - x) >> 2) << 2);
+  int hi = x - (((x - g_wsi + 4) >> 2) << 2);
+  return x < 0 ? lo : (x >= g_wsi ? hi : x);
+}
+
+// (cos, sin) of p quarter turns
+vec2 crt_cs(int p)
+{
+  p &= 3;
+  return vec2(p == 0 ? 1.0 : (p == 2 ? -1.0 : 0.0), p == 1 ? 1.0 : (p == 3 ? -1.0 : 0.0));
+}
+// z * (-i)^p  and  z * i^p  (rotation by p quarter turns, z = (re, im))
+vec2 crt_rot(vec2 z, int p)
+{
+  vec2 cs = crt_cs(p);
+  return vec2(cs.x * z.x + cs.y * z.y, cs.x * z.y - cs.y * z.x);
+}
+vec2 crt_unrot(vec2 z, int p)
+{
+  vec2 cs = crt_cs(p);
+  return vec2(cs.x * z.x - cs.y * z.y, cs.x * z.y + cs.y * z.x);
+}
+
+// The console's encoder input (LM ntsc_encode): Y'IQ of the picture averaged over the sample's cell.
+// One bilinear tap at the cell centre; where a cell spans more than two source texels (high internal
+// resolutions) two taps a quarter cell apart (diagonally), so the average still covers the cell.
+vec3 crt_yiq_at(int m, int row)
+{
+  vec2 cell = vec2(g_ws, float(g_lines));
+  vec2 pc = (vec2(float(m), float(row)) + 0.5) / cell;
+  vec3 c = crt_src(pc - g_e_off);
+  if (g_e_two)
+    c = 0.5 * (c + crt_src(pc + g_e_off));
+  return crt_rgb_to_yiq(clamp(c, vec3(0.0), vec3(1.0)));
+}
+
+// Input sample m of `row` for the kernels: (Y, chroma rotated by the carrier phase of the line
+// being decoded, q). RF: plus the multipath ghost, an echo of the signal delayed by g_ghost_d samples
+// (its chroma arrives at another carrier phase; with each sample rotated at its own position that is
+// just the same rotation at the earlier sample).
+vec4 crt_E(int m, int row, int q)
+{
+  int mf = crt_fold4(m);
+  vec3 s = crt_yiq_at(mf, row);
+  vec2 z = crt_rot(s.yz, m + q);
+#if CRT_SIGNAL == 3
+  if (g_ghost > 0.0)
+  {
+    int mg = m - g_ghost_d;
+    vec3 t = crt_yiq_at(crt_fold4(mg), row);
+    s.x += g_ghost * t.x;
+    z += g_ghost * crt_rot(t.yz, mg + q);
+  }
+#endif
+  return vec4(s.x, z, 0.0);
+}
+
+// Mains hum (LM ntsc_filter): 60 Hz ripple on the gain beating against the 59.94 Hz fields.
+float crt_hum(int row)
+{
+#if CRT_SIGNAL == 3
+  return 1.0 - g_hum * (0.5 + 0.5 * sin(6.2831853 * (float(row) / float(g_lines) + g_hum_phase)));
+#else
+  return 1.0;
+#endif
+}
+
+#if CRT_SIGNAL == 3
+// White noise (new every field) and the interfering carrier (LM ntsc_filter). LM adds them after the
+// encoder / tuner filters; here they join the luma input of the kernels (one kernel set less). The
+// TV's luma filter (3.4 MHz on RF) is narrower than the tuner, so the snow looks the same; its
+// colour part is a little weaker.
+float crt_added(int m, int row)
+{
+  int mf = crt_fold4(m);
+  float v = 0.0;
+  if (g_interf > 0.0)
+    v += g_interf * sin(6.2831853 * (float(mf) * 0.113 + float(row) * 0.31 + g_interf_phase));
+  if (g_noise > 0.0)
+  {
+    // two 16-bit uniform numbers from one hash: triangular noise of unit variance (LM: two hashes)
+    uint h = crt_hash3(uint(mf), uint(row), uint(g_field & 0xFFFF));
+    float a = float(h & 0xFFFFu) / 65536.0;
+    float b = float(h >> 16u) / 65536.0;
+    v += g_noise * (a + b - 1.0) * 2.449;
+  }
+  return v;
+}
+#endif
+
+#endif
+
+vec3 crt_row_rgb(int row, vec3 X, int q)
+{
+  float cmin = min(X.r, min(X.g, X.b));
+  int cA = int(floor(cmin - 0.5));
+  vec3 L0 = crt_column(cA - 2 + 0, row);
+  vec3 L1 = crt_column(cA - 2 + 1, row);
+  vec3 L2 = crt_column(cA - 2 + 2, row);
+  vec3 L3 = crt_column(cA - 2 + 3, row);
+  vec3 L4 = crt_column(cA - 2 + 4, row);
+  vec3 L5 = crt_column(cA - 2 + 5, row);
+  vec3 L6 = crt_column(cA - 2 + 6, row);
+  vec3 H0 = vec3(0.0), H1 = vec3(0.0), H2 = vec3(0.0);
+  { float w = g_hs_w[2];
+    H0 += w * L0; H1 += w * L1; H2 += w * L2; }
+  { float w = g_hs_w[1];
+    H0 += w * L1; H1 += w * L2; H2 += w * L3; }
+  { float w = g_hs_w[0];
+    H0 += w * L2; H1 += w * L3; H2 += w * L4; }
+  { float w = g_hs_w[1];
+    H0 += w * L3; H1 += w * L4; H2 += w * L5; }
+  { float w = g_hs_w[2];
+    H0 += w * L4; H1 += w * L5; H2 += w * L6; }
+  return crt_bilerp_guns(X, cA, H0, H1, H2);
+}
+
+// One scanline at the guns' column positions X: linear light per gun.
+vec3 crt_row(int row, vec3 X)
+{
+#if CRT_SIGNAL == 0
+  int q = 0;
+#else
+  int q = crt_row_quarter(row);
+#endif
+  return crt_row_rgb(row, X, q);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Electron beam (LM crt_final)
+// ---------------------------------------------------------------------------------------------
+// Gamma(1 + x) for 0 <= x <= 1 (Abramowitz & Stegun 6.1.36).
+float crt_gamma1p(float x)
+{
+  return 1.0 + x * (-0.577191652 + x * (0.988205891 + x * (-0.897056937 + x * (0.918206857 +
+         x * (-0.756704078 + x * (0.482199394 + x * (-0.193527818 + x * 0.035868343)))))));
+}
+
+// Beam intensity at distance d (line spacings) from a line of colour c: exp(-0.5 |d/s|^p), width s
+// and shape p growing with brightness, unit area; box = output pixel height^2 / 12 (anti-aliasing).
+float crt_beam(float d, float c, float box)
+{
+  float lc = log2(clamp(c, 1e-5, 1.0));
+  float s = mix(g_bmin, g_bmax, exp2(lc * g_bpow));
+  float p = mix(g_smin, g_smax, exp2(lc * g_spow));
+  float s2 = s * s + box;
+  float se = sqrt(s2);
+  float pe = mix(p, 2.0, box / s2);
+  float inv = 1.0 / pe;
+  float norm = 2.0 * se * exp2(inv) * crt_gamma1p(inv);
+  return exp(-0.5 * exp2(pe * log2(max(abs(d) / se, 1e-6)))) / norm;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Phosphor mask in screen pixels (LM phosphor_mask)
+// ---------------------------------------------------------------------------------------------
+float crt_coverage(float t0, float t1, float a, float b)
+{
+  float f1 = floor(t1) * (b - a) + clamp(fract(t1) - a, 0.0, b - a);
+  float f0 = floor(t0) * (b - a) + clamp(fract(t0) - a, 0.0, b - a);
+  return (f1 - f0) / (t1 - t0);
+}
+
+vec3 crt_stripes(float x, float t)
+{
+  float t0 = (x - 0.5) / t;
+  float t1 = (x + 0.5) / t;
+  float g = 0.03;
+  float third = 1.0 / 3.0;
+  return vec3(crt_coverage(t0, t1, g, third - g), crt_coverage(t0, t1, third + g, 2.0 * third - g),
+              crt_coverage(t0, t1, 2.0 * third + g, 1.0 - g)) / (third - 2.0 * g);
+}
+
+float crt_mask_rows(float y, float h, float gap)
+{
+  return crt_coverage((y - 0.5) / h, (y + 0.5) / h, gap * 0.5, 1.0 - gap * 0.5) / (1.0 - gap);
+}
+
+vec3 crt_mask(vec2 px)
+{
+  float t = max(g_msize, 1.0);
+  if (g_mtype == 0)
+    return crt_stripes(px.x, t);
+  if (g_mtype == 1)
+  {
+    float column = floor(px.x / t);
+    float y = px.y + (fract(column * 0.5) > 0.25 ? 0.5 * t : 0.0);
+    return crt_stripes(px.x, t) * crt_mask_rows(y, t, 0.3);
+  }
+  if (g_mtype == 2)
+  {
+    float h = 0.6 * t;
+    float row = floor(px.y / h);
+    float x = px.x + (fract(row * 0.5) > 0.25 ? 0.5 * t : 0.0);
+    return crt_stripes(x, t) * crt_mask_rows(px.y, h, 0.35);
+  }
+  return vec3(1.0);
+}
+
+float crt_mask_peak()
+{
+  float stripe = 1.0 / (1.0 / 3.0 - 2.0 * 0.03);
+  if (g_mtype == 0)
+    return stripe;
+  if (g_mtype == 1)
+    return stripe / 0.7;
+  if (g_mtype == 2)
+    return stripe / 0.65;
+  return 2.0;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Halation / diffusion (LM: blur pyramid of the line texture at 1/2 .. 1/8 resolution). One pass
+// cannot share a blurred copy between pixels, so each pixel sums the picture at the points of a
+// regular lattice fixed in the picture (cell size 0.6-1 sigma), with gaussian weights of its distance
+// to each point. Neighbouring pixels use the same points with weights that change smoothly: a smooth
+// haze, no grain and no copies of the picture.
+// Units: line-texture columns x lines (LM's), sigma ~3.7 for halation, ~16.5 for diffusion.
+// ---------------------------------------------------------------------------------------------
+vec3 crt_glow(vec2 uv, float sigma, float cell)
+{
+  vec2 grid = vec2(g_wc, float(g_lines));
+  vec2 p = uv * grid;
+  float R = 2.2 * sigma;
+  float inv2 = 0.5 / (sigma * sigma);
+  float wcut = exp(-R * R * inv2);
+  ivec2 c0 = ivec2(floor((p - R) / cell));
+  ivec2 c1 = ivec2(floor((p + R) / cell));
+  vec3 acc = vec3(0.0);
+  float wsum = 0.0;
+  for (int cy = c0.y; cy <= c1.y; cy++)
+  {
+    for (int cx = c0.x; cx <= c1.x; cx++)
+    {
+      vec2 s = (vec2(float(cx), float(cy)) + 0.5) * cell;
+      vec2 d = s - p;
+      float w = exp(-dot(d, d) * inv2) - wcut;
+      if (w > 0.0)
+      {
+        // linear light with gamma 2.5 (x^2 sqrt x: half the cost of pow; the haze differs from
+        // gamma 2.4 by a few percent in mid tones only)
+        vec3 c = crt_src(clamp(s / grid, vec2(0.0), vec2(1.0)));
+        acc += w * (c * c * sqrt(c));
+        wsum += w;
+      }
+    }
+  }
+  return acc / max(wsum, 1e-6);
+}
+
+const mat3 CRT_CS_M = mat3(0.939542064, 0.0177722231, -0.00162159994, 0.0501813569, 0.965792862, -0.00436974966, 0.0102765794, 0.0164349144, 1.00599135);
+const mat3 CRT_CS_J = mat3(0.831013968, 0.0114876787, -0.00611288848, 0.134417412, 0.960562683, -0.0246402419, 0.0345686207, 0.0279496387, 1.03075313);
+const mat3 CRT_CS_P = mat3(1.04404321, -5.63604937e-17, 2.92849806e-18, -0.0440432088, 1.0, 0.0117933783, -6.39732005e-17, 1.54293482e-17, 0.988206622);
+
+vec3 crt_colour_space(vec3 c)
+{
+  if (!OptionEnabled(correct_color_space))
+    return c;
+  if (game_color_space == 1)
+    return max(CRT_CS_J * c, vec3(0.0));
+  if (game_color_space == 2)
+    return max(CRT_CS_P * c, vec3(0.0));
+  return max(CRT_CS_M * c, vec3(0.0));
+}
+
+// ---------------------------------------------------------------------------------------------
+void main()
+{
+  // The picture: Dolphin's source rectangle in uv (0..1), its size in screen pixels from
+  // window_resolution (this Dolphin: the presented picture rectangle), cross-checked against the
+  // screen-space derivatives in case another Dolphin version means something else by it.
+  vec2 uv0 = (GetCoordinates() - src_rect.xy) / src_rect.zw;
+  vec2 dvp = 1.0 / max(abs(vec2(dFdx(uv0.x), dFdy(uv0.y))), vec2(1e-7));
+  vec2 vp = window_resolution.xy;
+  if (abs(vp.x - dvp.x) > 0.03 * dvp.x || abs(vp.y - dvp.y) > 0.03 * dvp.y)
+    vp = floor(dvp + 0.5);
+
+  crt_params();
+  g_src_px = src_rect.zw * GetResolution();
+  float asrc = g_src_px.x / g_src_px.y;
+  int pic_lines = GetOption(PICTURE_LINES);
+  int scan = GetOption(SCANLINES);
+  g_half = scan == 1;
+  g_lines = g_half ? pic_lines / 2 : pic_lines;
+  bool interlaced = scan == 2;
+  g_wc = float(g_lines) * asrc;
+  g_ws = float(pic_lines) * asrc * 1.06060606;  // 4fsc / 13.5 MHz pixel clock: 679 per 4:3 width
+  g_wsi = int(g_ws);
+  g_comb_step = g_half ? 1 : 2;
+  {
+    vec2 band = g_src_px / vec2(g_ws, float(g_lines));
+    g_e_two = band.x > 2.0 || band.y > 2.0;
+    g_e_off = vec2(band.x > 2.0 ? 0.25 : 0.0, band.y > 2.0 ? 0.25 : 0.0) / vec2(g_ws, float(g_lines));
+  }
+
+  // 59.94 Hz field clock in real time (1001 ms = 60 fields), whatever the presented frame rate.
+  uint ms = GetTime();
+  g_field = OptionEnabled(FIELD_CLOCK) ? int((ms / 1001u) * 60u + ((ms % 1001u) * 60u) / 1001u) : 0;
+
+#if CRT_SIGNAL > 0
+  g_sig_black = 0.0;
+  g_sig_gain = 1.0;
+#endif
+#if CRT_SIGNAL == 3
+  // RF: the demodulated picture comes out a little flat (AGC, black level lifted).
+  g_sig_black = 0.035;
+  g_sig_gain = 0.93;
+  g_noise = 0.08 * GetOption(NOISE);
+  g_ghost = GetOption(GHOST);
+  g_ghost_d = int(floor(GetOption(GHOST_DELAY) * 14.31818 + 0.5));
+  g_hum = 0.08 * GetOption(HUM);
+  // 60 Hz mains against 59.94 Hz fields: one turn every 1001 / 60 s.
+  uint hum_ms = OptionEnabled(FIELD_CLOCK) ? ms % 1001000u : 0u;
+  g_hum_phase = float((hum_ms * 60u) % 1001000u) / 1001000.0;
+  g_interf = 0.04 * GetOption(INTERFERENCE);
+  g_interf_phase = fract(float(g_field & 0xFFFF) * 0.137);
+#endif
+
+  // Geometry: barrel distortion, nearer edge just touching the screen; rounded corners in pixels.
+  float aspect = vp.x / vp.y;
+  vec2 p = uv0 * 2.0 - 1.0;
+  float k = g_curv;
+  vec2 pa = p * vec2(aspect, 1.0);
+  float r2 = dot(pa, pa) / (aspect * aspect + 1.0);
+  float edge = min(aspect * aspect, 1.0) / (aspect * aspect + 1.0);
+  p = p * (1.0 + k * r2) / (1.0 + k * edge);
+  vec2 uv = p * 0.5 + 0.5;
+  vec2 half_size = 0.5 * vp;
+  float radius = g_corner * vp.y;
+  vec2 qd = abs(p) * half_size - (half_size - vec2(radius));
+  float dist = length(max(qd, vec2(0.0))) + min(max(qd.x, qd.y), 0.0) - radius;
+  float inside = clamp(0.5 - dist, 0.0, 1.0);
+  if (inside <= 0.0)
+  {
+    SetOutput(vec4(0.0, 0.0, 0.0, 1.0));
+    return;
+  }
+
+  // Scanline grid (LM scan_setup / scan1).
+  float lines = float(g_lines);
+  float spacing = interlaced ? 2.0 : 1.0;
+  float field_off = interlaced ? float(g_field & 1) : 0.0;
+  float yf = (uv.y * lines - 0.5 - field_off) / spacing;
+  float l0 = floor(yf);
+  float d0 = yf - l0;
+  // Output pixel height in line spacings (curvature magnifies towards the edges).
+  float fp = lines / (vp.y * spacing) * (1.0 + 3.0 * k * r2) / (1.0 + k * edge);
+  float box = fp * fp / 12.0;
+  int first = g_bmax > 0.5 ? -1 : 0;
+  int last = g_bmax > 0.5 ? 2 : 1;
+  vec3 offy = vec3(g_cr.y, g_cg.y, g_cb.y) / spacing;
+  if (max(abs(offy.r), max(abs(offy.g), abs(offy.b))) > 0.25)
+  {
+    first -= 1;
+    last += 1;
+  }
+  vec3 X = uv.x * g_wc + vec3(g_cr.x, g_cg.x, g_cb.x);  // LM: offsets in line-texture columns
+
+  vec3 col = vec3(0.0);
+  for (int kr = first; kr <= last; kr++)
+  {
+    float rowf = (l0 + float(kr)) * spacing + field_off;
+    if (rowf < 0.0 || rowf >= lines)
+      continue;
+    int row = int(rowf);
+    vec3 Xr = X;
+#if CRT_SIGNAL == 3
+    float jitter = GetOption(JITTER);
+    if (jitter > 0.0)
+    {
+      // The TV's horizontal sync locks a little differently on every line of every field.
+      float h = crt_rnd(crt_hash3(uint(row), uint(g_field & 0xFFFF), 0x68e31da4u)) - 0.5;
+      float wobble = sin(float(row) * 0.045 + float(g_field & 0xFFFF) * 0.37);
+      Xr += jitter * (1.2 * h + 0.3 * wobble) * (g_wc / (480.0 * asrc));
+    }
+#endif
+    vec3 c = crt_row(row, Xr);
+    vec3 d = vec3(d0 - float(kr)) + offy;
+    col += c * vec3(crt_beam(d.r, c.r, box), crt_beam(d.g, c.g, box), crt_beam(d.b, c.b, box));
+  }
+  col = crt_colour_space(col);
+
+  // Glow lattice: cell size in sigmas per quality level.
+  int gq = GetOption(GLOW_QUALITY);
+  float cell = gq == 0 ? 1.0 : (gq == 1 ? 0.75 : 0.6);
+
+  // Halation: light scattered inside the glass, before the mask (LM: 1/2-res blur, sigma ~3.7).
+  if (g_halation > 0.0)
+  {
+    vec3 halo = crt_colour_space(crt_glow(uv, 3.7, 3.7 * cell));
+    col = mix(col, halo, g_halation);
+  }
+  col *= g_bright;
+
+  // Phosphor mask, brightness compensated; it fades in highlights (the brightest phosphor is never
+  // driven past 1), a third of its strength always kept (LM crt_final).
+  float peak = crt_mask_peak();
+  vec3 limit = clamp((1.0 / max(col, vec3(1e-4)) - 1.0) / (peak - 1.0), vec3(0.0), vec3(1.0));
+  vec3 strength = max(min(vec3(g_mstr), limit), vec3(g_mstr * 0.35));
+  vec3 x = col * mix(vec3(1.0), crt_mask(gl_FragCoord.xy), strength);
+
+  // Diffusion across the faceplate and bloom around bright areas (LM: 1/8-res blur, sigma ~16.5).
+  if (g_diffusion > 0.0 || g_bloom > 0.0)
+  {
+    vec3 wide = crt_colour_space(crt_glow(uv, 16.5, 16.5 * cell)) * g_bright;
+    x = mix(x, wide, g_diffusion) + g_bloom * wide * wide;
+  }
+
+  x = clamp(x, vec3(0.0), vec3(1.0)) * inside;
+  vec3 outc;
+  if (OptionEnabled(linear_space_output))
+  {
+    // HDR / linear swapchain: linear light, SDR white at Dolphin's paper white.
+    outc = x * (OptionEnabled(hdr_output) ? hdr_paper_white_nits / hdr_sdr_white_nits : 1.0);
+  }
+  else
+  {
+    outc = pow(x, vec3(1.0 / g_gout));
+  }
+  SetOutput(vec4(outc, 1.0));
+}
