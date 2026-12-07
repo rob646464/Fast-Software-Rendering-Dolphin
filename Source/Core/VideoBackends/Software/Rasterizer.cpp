@@ -443,7 +443,8 @@ private:
   alignas(64) std::atomic<u32> m_sleepers{0};
   alignas(64) std::atomic<u64> m_wait_target{~u64(0)};
   std::atomic<bool> m_quit{false};
-  std::atomic<bool> m_unmerged{false};
+  // Set for every queued job, so keep it away from m_quit, which idle workers poll constantly.
+  alignas(64) std::atomic<bool> m_unmerged{false};
 };
 
 RasterThreadPool s_pool;
@@ -459,6 +460,9 @@ public:
   bool StartChunks(ChunkFunc func, const void* context, u32 num_chunks);
   void WaitForChunk(u32 chunk);
   void FinishChunks();
+  // For a thread other than the one using the helpers: runs chunks of the current set that no
+  // helper has claimed yet. Returns whether it ran any.
+  bool HelpFromOtherThread();
 
 private:
   void HelperMain();
@@ -574,6 +578,38 @@ void ChunkHelperPool::FinishChunks()
   for (u32 chunk = 0; chunk < num_chunks; chunk++)
     WaitForChunk(chunk);
   m_owner.unlock();
+}
+
+bool ChunkHelperPool::HelpFromOtherThread()
+{
+  if (m_threads.empty())
+    return false;
+  // Same as a helper: the function, context, chunk count and floating-point state are written
+  // before m_gen, and a chunk is only claimed if m_claim is still at this generation (the owner
+  // waits for every claimed chunk before starting another set).
+  const u32 gen = m_gen.load(std::memory_order_acquire);
+  const u64 claim = m_claim.load(std::memory_order_relaxed);
+  if (static_cast<u32>(claim >> 32) != gen ||
+      static_cast<u32>(claim) >= m_num_chunks.load(std::memory_order_relaxed))
+  {
+    return false;
+  }
+#if defined(_M_X86_64)
+  // Run the chunks with the owner's floating-point state, then restore this thread's own,
+  // exception flags included.
+  const u32 saved_csr = _mm_getcsr();
+  const u64 saved_float_control = t_float_control;
+  t_float_control = GetFloatControl();
+  UseFloatControl(m_float_control.load(std::memory_order_relaxed));
+  bool ran = false;
+  while (RunNextChunk(gen))
+    ran = true;
+  _mm_setcsr(saved_csr);
+  t_float_control = saved_float_control;
+  return ran;
+#else
+  return false;
+#endif
 }
 
 void ChunkHelperPool::HelperMain()
@@ -797,7 +833,9 @@ void RasterThreadPool::PublishJob()
   }
 
   m_job_rows[m_write_local % JOB_RING_SIZE] = GetJobRows(job, static_cast<int>(m_lanes.size()));
-  m_unmerged.store(true, std::memory_order_relaxed);
+  // Only write the flag when it changes (it's set once per batch of work, not per job).
+  if (!m_unmerged.load(std::memory_order_relaxed))
+    m_unmerged.store(true, std::memory_order_relaxed);
   m_write_local++;
   // Idle workers poll m_write, so publish jobs in small groups to keep the GPU thread from
   // fighting over that cache line for every triangle.
@@ -912,9 +950,15 @@ void RasterThreadPool::WaitForIdle()
     for (int spin = 0; lane->read.load(std::memory_order_acquire) < target; spin++)
     {
       if (spin < 2048)
+      {
         SpinPause();
-      else
-        std::this_thread::yield();
+        continue;
+      }
+      // A lane can be left with work while every worker sleeps (a thread that held it while a
+      // worker looked released it after processing only up to an older target), so wake them up.
+      if ((spin & 255) == 0 && m_sleepers.load(std::memory_order_seq_cst) != 0)
+        m_write.notify_all();
+      std::this_thread::yield();
     }
   }
 }
@@ -1197,6 +1241,13 @@ void WaitForChunk(u32 chunk)
 void FinishChunks()
 {
   s_chunk_helpers.FinishChunks();
+}
+
+bool HelpWhileWaiting()
+{
+  // Only the vertex chunks: the front end thread waits for them, while the raster lanes have
+  // workers of their own (helping with those as well measured no better).
+  return s_chunk_helpers.HelpFromOtherThread();
 }
 
 void Sync()

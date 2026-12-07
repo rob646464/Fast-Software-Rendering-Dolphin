@@ -278,9 +278,16 @@ void Drain()
 {
   if (!s_threaded)
     return;
+  // Rather than only wait for the front end thread, run the vertex chunks it has handed out.
+  // Checking for work touches shared cache lines, so only do it every few spins.
   int spins = 0;
   while (s_read.load(std::memory_order_acquire) != s_write_local)
   {
+    if ((spins & 31) == 0 && Rasterizer::HelpWhileWaiting())
+    {
+      spins = 1;
+      continue;
+    }
     if (++spins < SPIN)
       Pause();
     else

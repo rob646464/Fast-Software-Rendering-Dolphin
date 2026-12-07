@@ -61,6 +61,10 @@ void WaitForChunk(u32 chunk);
 // Waits until every chunk has run.
 void FinishChunks();
 
+// Called by the GPU thread while it waits for the front end thread: runs vertex chunks that no
+// helper has claimed yet. Returns whether it ran any.
+bool HelpWhileWaiting();
+
 // Waits for all queued rasterization to finish and updates perf counters, the bounding box and
 // statistics. Must be called (on the GPU thread) before anything reads the EFB or those values.
 void Sync();
