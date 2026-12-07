@@ -5,7 +5,10 @@
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <cstddef>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <mutex>
@@ -224,6 +227,14 @@ struct RasterContext
 
   Tev tev;
   RasterBlock rasterBlock;
+#if defined(_M_X86_64)
+  // The inputs of the last block drawn with Tev::DrawBlock (which keeps referring to them).
+  Tev::BlockPixels block_pixels;
+  // For DOLPHIN_SW_BLOCKS=2 (see CheckBlock).
+  std::unique_ptr<Tev> check_ref;
+  std::unique_ptr<Tev> check_block;
+  u64 check_batch_id = ~u64(0);
+#endif
   const TriangleJob* job = nullptr;
   u64 batch_id = ~u64(0);
 
@@ -1519,10 +1530,9 @@ static inline int iround(float x)
   return t;
 }
 
-static void Draw(RasterContext& ctx, s32 x, s32 y, s32 xi, s32 yi)
+static void DrawPixel(RasterContext& ctx, Tev& tev, s32 x, s32 y, s32 xi, s32 yi)
 {
   const TriangleJob& job = *ctx.job;
-  Tev& tev = ctx.tev;
   RasterBlock& rasterBlock = ctx.rasterBlock;
 
   tev.counters.rasterized_pixels++;
@@ -1596,6 +1606,291 @@ static void Draw(RasterContext& ctx, s32 x, s32 y, s32 xi, s32 yi)
   // The Tev reads the LODs straight from rasterBlock (see RasterContext).
   tev.Draw();
 }
+
+static void Draw(RasterContext& ctx, s32 x, s32 y, s32 xi, s32 yi)
+{
+  DrawPixel(ctx, ctx.tev, x, y, xi, yi);
+}
+
+#if defined(_M_X86_64)
+// DOLPHIN_SW_BLOCKS=2: every block drawn with Tev::DrawBlock is also run through Tev::Draw (up to
+// the fog factor, without touching the EFB), and the results are compared. Mismatches go to the
+// file named by DOLPHIN_SW_BLOCKS_LOG (or the log).
+static bool CheckBlocks()
+{
+  static const bool check = [] {
+    const char* env = std::getenv("DOLPHIN_SW_BLOCKS");
+    return env && env[0] == '2';
+  }();
+  return check;
+}
+
+static void ReportBlockCheck(const char* what, const TriangleJob& job, s32 x, s32 y, int lane,
+                             u32 got, u32 expected)
+{
+  static std::mutex mutex;
+  static std::FILE* file = [] {
+    const char* path = std::getenv("DOLPHIN_SW_BLOCKS_LOG");
+    return path ? std::fopen(path, "a") : nullptr;
+  }();
+  static u64 reports = 0;
+  std::lock_guard lock(mutex);
+  if (++reports > 1000)
+    return;
+  const BPMemory& bp = job.state->bp;
+  const std::string line = fmt::format(
+      "block check {} mismatch at ({}, {}) lane {}: got {:08x} expected {:08x} (stages {} "
+      "texgens {} colchans {} fog {} zmode {})",
+      what, x, y, lane, got, expected, bp.genMode.numtevstages + 1, bp.genMode.numtexgens,
+      bp.genMode.numcolchans, static_cast<u32>(bp.fog.c_proj_fsel.fsel.Value()), bp.zmode.hex);
+  if (file)
+  {
+    std::fprintf(file, "%s\n", line.c_str());
+    std::fflush(file);
+  }
+  else
+  {
+    ERROR_LOG_FMT(VIDEO, "{}", line);
+  }
+}
+
+static void ReportBlockCount()
+{
+  static std::atomic<u64> blocks{0};
+  const u64 n = blocks.fetch_add(1, std::memory_order_relaxed) + 1;
+  if ((n & ((u64(1) << 22) - 1)) != 0)
+    return;
+  const char* path = std::getenv("DOLPHIN_SW_BLOCKS_LOG");
+  if (std::FILE* file = path ? std::fopen(path, "a") : nullptr)
+  {
+    std::fprintf(file, "checked %llu blocks\n", static_cast<unsigned long long>(n));
+    std::fclose(file);
+  }
+}
+
+#endif
+
+#if defined(_M_X86_64)
+// Draw for the pixels of a block whose bits are set in cover (bit xi + 2 * yi), with the TEV
+// stages run for all of them at once (Tev::DrawBlock). Same results as calling Draw for them in
+// that order.
+static void DrawBlock4Impl(RasterContext& ctx, s32 x, s32 y, u32 cover)
+{
+  const TriangleJob& job = *ctx.job;
+  Tev& tev = ctx.tev;
+  const RasterBlock& rasterBlock = ctx.rasterBlock;
+  const BPMemory& bp = job.state->bp;
+
+  // z for the 4 pixels, as in Draw: std::clamp, then a conversion that turns NaN into INT_MIN.
+  alignas(16) s32 z_values[4];
+  {
+    const Slope& zs = job.ZSlope;
+    const s32 rx = x - zs.x0;
+    const s32 ry = y - zs.y0;
+    const __m128 dx =
+        _mm_add_ps(_mm_set1_ps(zs.xOff), _mm_cvtepi32_ps(_mm_setr_epi32(rx, rx + 1, rx, rx + 1)));
+    const __m128 dy =
+        _mm_add_ps(_mm_set1_ps(zs.yOff), _mm_cvtepi32_ps(_mm_setr_epi32(ry, ry, ry + 1, ry + 1)));
+    const __m128 value =
+        _mm_add_ps(_mm_add_ps(_mm_set1_ps(zs.f0), _mm_mul_ps(_mm_set1_ps(zs.dfdx), dx)),
+                   _mm_mul_ps(_mm_set1_ps(zs.dfdy), dy));
+    const __m128 clamped =
+        _mm_min_ps(_mm_max_ps(value, _mm_setzero_ps()), _mm_set1_ps(16777215.0f));
+    const __m128 nan = _mm_cmpunord_ps(value, value);
+    const __m128i z = _mm_blendv_epi8(_mm_cvttps_epi32(clamped), _mm_set1_epi32(INT32_MIN),
+                                      _mm_castps_si128(nan));
+    _mm_store_si128(reinterpret_cast<__m128i*>(z_values), z);
+  }
+
+  const u32 covered = static_cast<u32>(std::popcount(cover));
+  tev.counters.rasterized_pixels += covered;
+  u32 mask = cover;
+  if (bp.GetEmulatedZ() == EmulatedZ::Early)
+  {
+    // TODO: Test if perf regs are incremented even if test is disabled
+    tev.counters.perf_quad_calls[PQ_ZCOMP_INPUT_ZCOMPLOC] += covered;
+    if (bp.zmode.test_enable)
+      mask = EfbInterface::ZCompareBlock(bp, static_cast<u16>(x), static_cast<u16>(y), z_values,
+                                         cover);
+    tev.counters.perf_quad_calls[PQ_ZCOMP_OUTPUT_ZCOMPLOC] += static_cast<u32>(std::popcount(mask));
+  }
+  if (mask == 0)
+    return;
+  // (Only now: the Tev may still refer to the inputs of the previous block.)
+  Tev::BlockPixels& px = ctx.block_pixels;
+  px.mask = mask;
+  px.x = x;
+  px.y = y;
+  std::memcpy(px.z, z_values, sizeof(px.z));
+
+  const u32 last = 31 - static_cast<u32>(std::countl_zero(mask));
+  ctx.last_tev_key =
+      GetOrderKey(job.order, x + static_cast<s32>(last & 1), y + static_cast<s32>(last >> 1));
+
+  // colors, as in Draw (lanes: pixels (0, 0), (1, 0), (0, 1), (1, 1))
+  const float dx0 = job.WSlope.GetDX(x);
+  const float dx1 = job.WSlope.GetDX(x + 1);
+  const float dy0 = job.WSlope.GetDY(y);
+  const float dy1 = job.WSlope.GetDY(y + 1);
+  const __m128 vdx = _mm_setr_ps(dx0, dx1, dx0, dx1);
+  const __m128 vdy = _mm_setr_ps(dy0, dy0, dy1, dy1);
+  const u32 num_colchans = bp.genMode.numcolchans;
+  for (u32 i = 0; i < 2; i++)
+  {
+    for (int comp = 0; comp < 4; comp++)
+    {
+      if (i >= num_colchans)
+      {
+        px.color[i][comp] = _mm_set1_epi32(tev.Color[i][comp]);
+        continue;
+      }
+      const Slope& s = job.ColorSlopes[i][comp];
+      __m128 color = _mm_add_ps(_mm_add_ps(_mm_set1_ps(s.f0), _mm_mul_ps(_mm_set1_ps(s.dfdx), vdx)),
+                                _mm_mul_ps(_mm_set1_ps(s.dfdy), vdy));
+      color = _mm_max_ps(_mm_setzero_ps(), _mm_min_ps(_mm_set1_ps(255.0f), color));
+      // NaN converts to INT_MIN, which Draw turns into 0 as well.
+      px.color[i][comp] = _mm_max_epi32(_mm_cvttps_epi32(color), _mm_setzero_si128());
+    }
+  }
+
+  // tex coords, as s17.7 values in 24 bits
+  const u32 num_texgens = bp.genMode.numtexgens;
+  const __m128 scale = _mm_set1_ps(128.0f);
+  for (u32 i = 0; i < num_texgens; i++)
+  {
+    const __m128 u =
+        _mm_setr_ps(rasterBlock.Pixel[0][0].Uv[i][0], rasterBlock.Pixel[1][0].Uv[i][0],
+                    rasterBlock.Pixel[0][1].Uv[i][0], rasterBlock.Pixel[1][1].Uv[i][0]);
+    const __m128 v =
+        _mm_setr_ps(rasterBlock.Pixel[0][0].Uv[i][1], rasterBlock.Pixel[1][0].Uv[i][1],
+                    rasterBlock.Pixel[0][1].Uv[i][1], rasterBlock.Pixel[1][1].Uv[i][1]);
+    const __m128i s = _mm_cvttps_epi32(_mm_mul_ps(u, scale));
+    const __m128i t = _mm_cvttps_epi32(_mm_mul_ps(v, scale));
+    px.s[i] = _mm_srai_epi32(_mm_slli_epi32(s, 8), 8);
+    px.t[i] = _mm_srai_epi32(_mm_slli_epi32(t, 8), 8);
+  }
+  if (num_texgens == 0)
+  {
+    px.s[0] = _mm_set1_epi32(tev.Uv[0].s);
+    px.t[0] = _mm_set1_epi32(tev.Uv[0].t);
+  }
+
+  tev.DrawBlock(px);
+}
+
+static void MergeCounters(Tev::Counters& into, const Tev::Counters& from)
+{
+  for (int i = 0; i < PQ_NUM_MEMBERS; i++)
+    into.perf_quad_calls[i] += from.perf_quad_calls[i];
+  into.rasterized_pixels += from.rasterized_pixels;
+  into.tev_pixels_in += from.tev_pixels_in;
+  into.tev_pixels_out += from.tev_pixels_out;
+  if (from.bbox_updated)
+  {
+    into.bbox_updated = true;
+    into.bbox_left = std::min(into.bbox_left, from.bbox_left);
+    into.bbox_right = std::max(into.bbox_right, from.bbox_right);
+    into.bbox_top = std::min(into.bbox_top, from.bbox_top);
+    into.bbox_bottom = std::max(into.bbox_bottom, from.bbox_bottom);
+  }
+}
+
+static bool SameCounters(const Tev::Counters& a, const Tev::Counters& b)
+{
+  return a.perf_quad_calls == b.perf_quad_calls && a.rasterized_pixels == b.rasterized_pixels &&
+         a.tev_pixels_in == b.tev_pixels_in && a.tev_pixels_out == b.tev_pixels_out &&
+         a.bbox_updated == b.bbox_updated &&
+         (!a.bbox_updated || (a.bbox_left == b.bbox_left && a.bbox_right == b.bbox_right &&
+                              a.bbox_top == b.bbox_top && a.bbox_bottom == b.bbox_bottom));
+}
+
+// DrawBlock4, checked against drawing the pixels with Draw: the EFB pixels of the block, the
+// counters and the per-pixel state left behind must all be the same.
+static void CheckedDrawBlock4(RasterContext& ctx, s32 x, s32 y, u32 cover)
+{
+  const TriangleJob& job = *ctx.job;
+  if (!ctx.check_ref)
+  {
+    ctx.check_ref = std::make_unique<Tev>();
+    ctx.check_block = std::make_unique<Tev>();
+    for (Tev* tev : {ctx.check_ref.get(), ctx.check_block.get()})
+    {
+      tev->IndirectLod = ctx.rasterBlock.IndirectLod;
+      tev->IndirectLinear = ctx.rasterBlock.IndirectLinear;
+      tev->TextureLod = ctx.rasterBlock.TextureLod;
+      tev->TextureLinear = ctx.rasterBlock.TextureLinear;
+    }
+  }
+  Tev& ref = *ctx.check_ref;
+  if (ctx.check_batch_id != job.batch_id)
+  {
+    ref.SetBatchState(*job.state);
+    ctx.check_block->SetBatchState(*job.state);
+    ctx.check_batch_id = job.batch_id;
+  }
+  // The state before the block (ctx.tev may still refer to the inputs of the previous block).
+  ref.CopyCarryStateFrom(ctx.tev);
+
+  u32 efb_before[8];
+  EfbInterface::ReadBlockRaw(static_cast<u16>(x), static_cast<u16>(y), efb_before);
+
+  // The block.
+  const Tev::Counters counters = ctx.tev.counters;
+  ctx.tev.counters = {};
+  DrawBlock4Impl(ctx, x, y, cover);
+  const Tev::Counters block_counters = ctx.tev.counters;
+  ctx.tev.counters = counters;
+  MergeCounters(ctx.tev.counters, block_counters);
+  u32 efb_block[8];
+  EfbInterface::ReadBlockRaw(static_cast<u16>(x), static_cast<u16>(y), efb_block);
+  const u64 block_key = ctx.last_tev_key;
+
+  // The pixels one by one, from the same EFB contents.
+  EfbInterface::WriteBlockRaw(static_cast<u16>(x), static_cast<u16>(y), efb_before);
+  ref.counters = {};
+  for (u32 i = 0; i < 4; i++)
+  {
+    if ((cover >> i) & 1)
+    {
+      const s32 xi = static_cast<s32>(i & 1);
+      const s32 yi = static_cast<s32>(i >> 1);
+      DrawPixel(ctx, ref, x + xi, y + yi, xi, yi);
+    }
+  }
+  u32 efb_ref[8];
+  EfbInterface::ReadBlockRaw(static_cast<u16>(x), static_cast<u16>(y), efb_ref);
+  EfbInterface::WriteBlockRaw(static_cast<u16>(x), static_cast<u16>(y), efb_block);
+
+  for (int i = 0; i < 4; i++)
+  {
+    if (efb_block[i] != efb_ref[i])
+      ReportBlockCheck("color", job, x, y, i, efb_block[i], efb_ref[i]);
+    if (efb_block[4 + i] != efb_ref[4 + i])
+      ReportBlockCheck("depth", job, x, y, i, efb_block[4 + i], efb_ref[4 + i]);
+  }
+  if (!SameCounters(block_counters, ref.counters))
+  {
+    ReportBlockCheck("counters", job, x, y, 0, block_counters.tev_pixels_out,
+                     ref.counters.tev_pixels_out);
+  }
+  if (ctx.last_tev_key != block_key)
+    ReportBlockCheck("key", job, x, y, 0, u32(block_key), u32(ctx.last_tev_key));
+  // (DrawPixel doesn't set the key when no pixel passes early depth; DrawBlock4 doesn't either.)
+  Tev& block = *ctx.check_block;
+  block.CopyCarryStateFrom(ctx.tev);
+  if (!block.SameCarryState(ref))
+    ReportBlockCheck("state", job, x, y, 0, cover, 0);
+  ReportBlockCount();
+}
+
+static void DrawBlock4(RasterContext& ctx, s32 x, s32 y, u32 cover)
+{
+  if (CheckBlocks()) [[unlikely]]
+    CheckedDrawBlock4(ctx, x, y, cover);
+  else
+    DrawBlock4Impl(ctx, x, y, cover);
+}
+#endif
 
 static inline void CalculateLOD(const BPMemory& bp, const RasterBlock& rasterBlock, s32* lodp,
                                 bool* linear, u32 texmap, u32 texcoord)
@@ -2014,6 +2309,13 @@ static void RasterizeTriangle(RasterContext& context, int thread_index, int num_
       // We still need to check min/max x/y because of the scissor
       if (a == 0xF && b == 0xF && c == 0xF && x >= minx && x1_ < maxx && y >= miny && y1_ < maxy)
       {
+#if defined(_M_X86_64)
+        if (context.tev.CanDrawBlocks())
+        {
+          DrawBlock4(context, x, y, 0xf);
+          continue;
+        }
+#endif
         for (s32 iy = 0; iy < BLOCK_SIZE; iy++)
         {
           for (s32 ix = 0; ix < BLOCK_SIZE; ix++)
@@ -2028,6 +2330,8 @@ static void RasterizeTriangle(RasterContext& context, int thread_index, int num_
         s32 CY2 = C2 + DX23 * y0 - DY23 * x0;
         s32 CY3 = C3 + DX31 * y0 - DY31 * x0;
 
+        // The pixels to draw: bit ix + 2 * iy.
+        u32 cover = 0;
         for (s32 iy = 0; iy < BLOCK_SIZE; iy++)
         {
           s32 CX1 = CY1;
@@ -2041,7 +2345,7 @@ static void RasterizeTriangle(RasterContext& context, int thread_index, int num_
               // This check enforces the scissor rectangle, since it might not be aligned with the
               // blocks
               if (x + ix >= minx && x + ix < maxx && y + iy >= miny && y + iy < maxy)
-                Draw(context, x + ix, y + iy, ix, iy);
+                cover |= 1u << (ix + BLOCK_SIZE * iy);
             }
 
             CX1 -= FDY12;
@@ -2052,6 +2356,24 @@ static void RasterizeTriangle(RasterContext& context, int thread_index, int num_
           CY1 += FDX12;
           CY2 += FDX23;
           CY3 += FDX31;
+        }
+
+#if defined(_M_X86_64)
+        if (context.tev.CanDrawBlocks())
+        {
+          if (cover != 0)
+            DrawBlock4(context, x, y, cover);
+          continue;
+        }
+#endif
+        for (u32 i = 0; i < 4; i++)
+        {
+          if ((cover >> i) & 1)
+          {
+            const s32 ix = static_cast<s32>(i & 1);
+            const s32 iy = static_cast<s32>(i >> 1);
+            Draw(context, x + ix, y + iy, ix, iy);
+          }
         }
       }
     }

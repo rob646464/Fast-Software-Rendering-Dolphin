@@ -6,6 +6,7 @@
 #include <array>
 
 #include "Common/EnumMap.h"
+#include "Common/Intrinsics.h"
 #include "VideoCommon/BPMemory.h"
 #include "VideoCommon/PerfQueryBase.h"
 #include "VideoCommon/VideoCommon.h"
@@ -291,10 +292,37 @@ class Tev
       std::array<s16, 8> lo;         // clamp range (first 4)
       std::array<s16, 8> hi;
     } lanes;
+    // The stage for DrawBlock, which keeps every register channel of the 4 pixels of a block in
+    // one vector of a register file (see BlockFile): the file entries of the color inputs (red,
+    // green, blue of a, b, c, d) and alpha inputs, and the values of the constant inputs.
+    std::array<u8, 12> block_color_in;
+    std::array<u8, 4> block_alpha_in;
+    std::array<s16, 16> block_consts;
+    u8 num_block_consts;
   };
   std::array<StageProgram, 16> m_stages{};
+  // Whether DrawBlock can be used for the batch.
+  bool m_blocks_ok = false;
+
+  // The entries of the DrawBlock register file: channels a, b, g, r of each.
+  enum BlockFile : u8
+  {
+    BLOCK_REG = 0,     // 4 TEV registers
+    BLOCK_TEX = 16,    // TexColor
+    BLOCK_RAS = 20,    // RasColor
+    BLOCK_KONST = 24,  // StageKonst
+    BLOCK_CONST = 28,  // the constant inputs of the stage (block_consts)
+    BLOCK_FILE_SIZE = 44,
+  };
 
   void BuildStagePrograms();
+  // Everything after the TEV stages: alpha test, z texture, fog, late depth test, blending.
+  // position may be modified (z texture).
+  // fog_int: the fog factor (0-256) if already computed, or -1.
+  void DrawOutput(const BPMemory& bp, u8* output, s32* position, TevColor raw_tex_color,
+                  s32 fog_int = -1);
+  // The fog factor (0-256) of the pixel at position.
+  s32 ScalarFogInt(const BPMemory& bp, const s32* position);
 
 public:
   s32 Position[3]{};
@@ -335,6 +363,35 @@ public:
 
   void IncPerfCounterQuadCount(PerfQueryType type) { counters.perf_quad_calls[type]++; }
 
+#if defined(_M_X86_64)
+  // The inputs of the pixels of a 2x2 block for DrawBlock, one 32-bit lane per pixel in the order
+  // (0, 0), (1, 0), (0, 1), (1, 1).
+  struct BlockPixels
+  {
+    // The pixels to draw (that are covered and pass the early depth test): bit i for lane i.
+    u32 mask;
+    s32 x;
+    s32 y;
+    s32 z[4];
+    // Color[channel][component] (0-255); the channels the batch doesn't have hold the values
+    // of Color.
+    __m128i color[2][4];
+    // Uv (sign-extended 24-bit values); if the batch has no texture coordinates, s[0] and t[0]
+    // hold the values of Uv[0].
+    __m128i s[8];
+    __m128i t[8];
+  };
+  // Whether the batch can be drawn with DrawBlock.
+  bool CanDrawBlocks() const { return m_blocks_ok; }
+  // Draws the pixels of a block as Draw would for each (in lane order), running the TEV stages
+  // for all of them at once. The LODs are read from TextureLod/TextureLinear as for Draw.
+  void DrawBlock(const BlockPixels& pixels);
+
+  // Whether the per-pixel state equals other's (neither may have a block pending). For checking
+  // DrawBlock against Draw (see Rasterizer).
+  bool SameCarryState(const Tev& other) const;
+#endif
+
   // Copies all per-pixel state (everything except the counters and the konst colors). Values
   // that a pixel reads without having set them itself come from the previously drawn pixel; this
   // lets the rasterizer hand that state over between threads.
@@ -344,4 +401,26 @@ public:
   void SetBatchState(const BatchState& state);
   const BatchState* GetBatchState() const { return m_state; }
   void Draw();
+
+private:
+#if defined(_M_X86_64)
+  // DrawBlock leaves the per-pixel state that the last pixel of the block would have left to be
+  // written when needed (by SetBatchState and CopyCarryStateFrom), since the next block of the
+  // batch sets all of the state it reads itself: the register file of the block, and the
+  // pixels and lane of that pixel (m_block_pixels is null when nothing is pending).
+  alignas(16) __m128i m_block_file[BLOCK_FILE_SIZE];
+  __m128i m_block_raw_tex;
+  const BlockPixels* m_block_pixels = nullptr;
+  int m_block_lane = 0;
+  bool m_block_any_tex = false;
+  u8 m_block_texcoord = 0;
+  u8 m_block_colchans = 0;
+  u8 m_block_texgens = 0;
+  TevColor m_block_konst;
+  alignas(16) s32 m_block_fog[4]{};
+  // Writes the state left by the pending block of src into this Tev.
+  void ApplyBlockState(const Tev& src);
+  // Computes the fog factor of the pixels of the block (DrawOutput's fog_int), if it can.
+  bool BlockFog(const BlockPixels& px, s32* fog_int);
+#endif
 };

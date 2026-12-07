@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "Common/CommonTypes.h"
+#include "Common/Intrinsics.h"
 
 struct BatchState;
 
@@ -34,6 +35,13 @@ void Sample(const BatchState& state, s32 s, s32 t, s32 lod, bool linear, u8 texm
 
 void SampleMip(const BatchState& state, s32 s, s32 t, s32 mip, bool linear, u8 texmap,
                u8* sample);
+
+#if defined(_M_X86_64)
+// Sample for 4 pixels with the same lod and linear (the pixels of a 2x2 block), with the same
+// results: s and t hold the coordinates of each pixel, and each 32-bit lane of the result holds the
+// 4 bytes that Sample writes to sample[0..3]. Needs SSE4.1.
+__m128i Sample4(const BatchState& state, __m128i s, __m128i t, s32 lod, bool linear, u8 texmap);
+#endif
 
 enum
 {

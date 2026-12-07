@@ -619,4 +619,149 @@ void SampleMip(const BatchState& state, s32 s, s32 t, s32 mip, bool linear, u8 t
     FetchTexel(level, imageS, imageT, sample);
   }
 }
+#if defined(_M_X86_64)
+namespace
+{
+// WrapCoord for 4 coordinates.
+DOLPHIN_FORCE_INLINE __m128i WrapCoord4(__m128i coord, WrapMode wrap_mode, int image_size)
+{
+  const __m128i mask = _mm_set1_epi32(image_size - 1);
+  switch (wrap_mode)
+  {
+  case WrapMode::Repeat:
+    return _mm_and_si128(coord, mask);
+  case WrapMode::Mirror:
+  {
+    // ~coord where (coord & image_size) != 0
+    const __m128i keep =
+        _mm_cmpeq_epi32(_mm_and_si128(coord, _mm_set1_epi32(image_size)), _mm_setzero_si128());
+    coord = _mm_xor_si128(coord, _mm_xor_si128(keep, _mm_set1_epi32(-1)));
+    return _mm_and_si128(coord, mask);
+  }
+  case WrapMode::Clamp:
+  default:
+    // (The other mode is invalid and behaves like clamp; Sample4 isn't used for it.)
+    return _mm_min_epi32(_mm_max_epi32(coord, _mm_setzero_si128()), mask);
+  }
+}
+
+// Byte i of each lane, as a 32-bit value.
+DOLPHIN_FORCE_INLINE __m128i Channel4(__m128i texels, int i)
+{
+  return _mm_and_si128(_mm_srli_epi32(texels, 8 * i), _mm_set1_epi32(0xff));
+}
+
+DOLPHIN_FORCE_INLINE __m128i Fetch4(const DecodedLevel& level, __m128i index)
+{
+  const u32* texels = level.texels.data();
+  return _mm_setr_epi32(static_cast<int>(texels[static_cast<u32>(_mm_cvtsi128_si32(index))]),
+                        static_cast<int>(texels[static_cast<u32>(_mm_extract_epi32(index, 1))]),
+                        static_cast<int>(texels[static_cast<u32>(_mm_extract_epi32(index, 2))]),
+                        static_cast<int>(texels[static_cast<u32>(_mm_extract_epi32(index, 3))]));
+}
+
+// SampleMip for 4 pixels.
+__m128i SampleMip4(const BatchState& state, __m128i s, __m128i t, s32 mip, bool linear, u8 texmap)
+{
+  const TexMode0& tm0 = state.bp.tex.GetUnit(texmap).texMode0;
+  const DecodedLevel& level = GetLevel(state, texmap, mip);
+  const int image_width = level.width;
+  const int image_height = level.height;
+  const __m128i width = _mm_set1_epi32(image_width);
+
+  if (mip)
+  {
+    s = _mm_sra_epi32(s, _mm_cvtsi32_si128(mip));
+    t = _mm_sra_epi32(t, _mm_cvtsi32_si128(mip));
+  }
+
+  if (!linear)
+  {
+    const __m128i image_s = WrapCoord4(_mm_srai_epi32(s, 7), tm0.wrap_s, image_width);
+    const __m128i image_t = WrapCoord4(_mm_srai_epi32(t, 7), tm0.wrap_t, image_height);
+    return Fetch4(level, _mm_add_epi32(_mm_mullo_epi32(image_t, width), image_s));
+  }
+
+  const __m128i offset = _mm_set1_epi32(64);
+  s = _mm_sub_epi32(s, offset);
+  t = _mm_sub_epi32(t, offset);
+  const __m128i one = _mm_set1_epi32(1);
+  const __m128i fract_mask = _mm_set1_epi32(0x7f);
+  const __m128i fract_s = _mm_and_si128(s, fract_mask);
+  const __m128i fract_t = _mm_and_si128(t, fract_mask);
+  const __m128i s0 = _mm_srai_epi32(s, 7);
+  const __m128i t0 = _mm_srai_epi32(t, 7);
+  const __m128i image_s = WrapCoord4(s0, tm0.wrap_s, image_width);
+  const __m128i image_t = WrapCoord4(t0, tm0.wrap_t, image_height);
+  const __m128i image_s1 = WrapCoord4(_mm_add_epi32(s0, one), tm0.wrap_s, image_width);
+  const __m128i image_t1 = WrapCoord4(_mm_add_epi32(t0, one), tm0.wrap_t, image_height);
+
+  const __m128i row0 = _mm_mullo_epi32(image_t, width);
+  const __m128i row1 = _mm_mullo_epi32(image_t1, width);
+  const __m128i t00 = Fetch4(level, _mm_add_epi32(row0, image_s));
+  const __m128i t10 = Fetch4(level, _mm_add_epi32(row0, image_s1));
+  const __m128i t01 = Fetch4(level, _mm_add_epi32(row1, image_s));
+  const __m128i t11 = Fetch4(level, _mm_add_epi32(row1, image_s1));
+
+  // The weights (at most 128 * 128) as pairs of 16-bit values, for _mm_madd_epi16.
+  const __m128i n128 = _mm_set1_epi32(128);
+  const __m128i inv_s = _mm_sub_epi32(n128, fract_s);
+  const __m128i inv_t = _mm_sub_epi32(n128, fract_t);
+  const __m128i w00 = _mm_mullo_epi32(inv_s, inv_t);
+  const __m128i w10 = _mm_mullo_epi32(fract_s, inv_t);
+  const __m128i w01 = _mm_mullo_epi32(inv_s, fract_t);
+  const __m128i w11 = _mm_mullo_epi32(fract_s, fract_t);
+  const __m128i w_top = _mm_or_si128(w00, _mm_slli_epi32(w10, 16));
+  const __m128i w_bottom = _mm_or_si128(w01, _mm_slli_epi32(w11, 16));
+
+  __m128i result = _mm_setzero_si128();
+  for (int i = 0; i < 4; i++)
+  {
+    const __m128i top = _mm_or_si128(Channel4(t00, i), _mm_slli_epi32(Channel4(t10, i), 16));
+    const __m128i bottom = _mm_or_si128(Channel4(t01, i), _mm_slli_epi32(Channel4(t11, i), 16));
+    const __m128i sum = _mm_add_epi32(_mm_madd_epi16(top, w_top), _mm_madd_epi16(bottom, w_bottom));
+    result = _mm_or_si128(result, _mm_slli_epi32(_mm_srli_epi32(sum, 14), 8 * i));
+  }
+  return result;
+}
+}  // namespace
+
+__m128i Sample4(const BatchState& state, __m128i s, __m128i t, s32 lod, bool linear, u8 texmap)
+{
+  int baseMip = 0;
+  bool mipLinear = false;
+
+  const auto& texUnit = state.bp.tex.GetUnit(texmap);
+  const TexMode0& tm0 = texUnit.texMode0;
+
+  const s32 lodFract = lod & 0xf;
+
+  if (lod > 0 && tm0.mipmap_filter != MipMode::None)
+  {
+    // use mipmap
+    baseMip = lod >> 4;
+    mipLinear = (lodFract && tm0.mipmap_filter == MipMode::Linear);
+
+    // if using nearest mip filter and lodFract >= 0.5 round up to next mip
+    if (tm0.mipmap_filter == MipMode::Point && lodFract >= 8)
+      baseMip++;
+  }
+
+  if (!mipLinear)
+    return SampleMip4(state, s, t, baseMip, linear, texmap);
+
+  const __m128i a = SampleMip4(state, s, t, baseMip, linear, texmap);
+  const __m128i b = SampleMip4(state, s, t, baseMip + 1, linear, texmap);
+  // (a * (16 - lodFract) + b * lodFract) >> 4 for each byte, as 16-bit pairs for _mm_madd_epi16
+  const __m128i weights = _mm_set1_epi32((16 - lodFract) | (lodFract << 16));
+  __m128i result = _mm_setzero_si128();
+  for (int i = 0; i < 4; i++)
+  {
+    const __m128i pair = _mm_or_si128(Channel4(a, i), _mm_slli_epi32(Channel4(b, i), 16));
+    const __m128i sum = _mm_srli_epi32(_mm_madd_epi16(pair, weights), 4);
+    result = _mm_or_si128(result, _mm_slli_epi32(_mm_and_si128(sum, _mm_set1_epi32(0xff)), 8 * i));
+  }
+  return result;
+}
+#endif
 }  // namespace TextureSampler

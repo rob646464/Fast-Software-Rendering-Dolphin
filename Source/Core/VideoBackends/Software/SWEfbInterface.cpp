@@ -792,6 +792,376 @@ bool ZCompare(const BPMemory& bp, u16 x, u16 y, u32 z)
   return pass;
 }
 
+void BlendTevBlock(const BPMemory& bp, u16 x, u16 y, const u8 (*colors)[4], u32 mask)
+{
+#if defined(_M_X86_64)
+  const PixelFormat format = bp.zcontrol.pixel_format;
+  const bool rgba6 = format == PixelFormat::RGBA6_Z24;
+  if (rgba6 || format == PixelFormat::RGB8_Z24 || format == PixelFormat::Z24 ||
+      format == PixelFormat::RGB565_Z16)
+  {
+    u32* const row0 = &efb[GetColorOffset(x, y)];
+    u32* const row1 = &efb[GetColorOffset(x, y + 1)];
+    const __m128i old = _mm_unpacklo_epi64(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(row0)),
+                                           _mm_loadl_epi64(reinterpret_cast<const __m128i*>(row1)));
+    // Bytes a, b, g, r of each pixel, as in BlendTev.
+    const __m128i src = _mm_loadu_si128(reinterpret_cast<const __m128i*>(colors));
+    const __m128i six_bits = _mm_set1_epi32(0x3f);
+
+    // GetPixelColor
+    __m128i dst;
+    if (rgba6)
+    {
+      const __m128i fields = _mm_or_si128(
+          _mm_or_si128(_mm_and_si128(old, six_bits),
+                       _mm_slli_epi32(_mm_and_si128(_mm_srli_epi32(old, 6), six_bits), 8)),
+          _mm_or_si128(_mm_slli_epi32(_mm_and_si128(_mm_srli_epi32(old, 12), six_bits), 16),
+                       _mm_slli_epi32(_mm_and_si128(_mm_srli_epi32(old, 18), six_bits), 24)));
+      // Convert6To8 for each byte (each at most 63, so nothing crosses into the next byte)
+      dst = _mm_or_si128(_mm_slli_epi32(fields, 2),
+                         _mm_and_si128(_mm_srli_epi32(fields, 4), _mm_set1_epi32(0x03030303)));
+    }
+    else
+    {
+      dst = _mm_or_si128(_mm_set1_epi32(0xff), _mm_slli_epi32(old, 8));
+    }
+
+    const __m128i ones = _mm_set1_epi32(-1);
+    __m128i result;
+    if (bp.blendmode.blend_enable)
+    {
+      if (bp.blendmode.subtract)
+      {
+        // SubtractBlend
+        result = _mm_subs_epu8(dst, src);
+      }
+      else
+      {
+        // BlendColor
+        const __m128i alpha_bytes =
+            _mm_setr_epi8(0, 0, 0, 0, 4, 4, 4, 4, 8, 8, 8, 8, 12, 12, 12, 12);
+        const __m128i src_alpha = _mm_shuffle_epi8(src, alpha_bytes);
+        const __m128i dst_alpha = _mm_shuffle_epi8(dst, alpha_bytes);
+        __m128i src_factor;
+        switch (bp.blendmode.src_factor)
+        {
+        case SrcBlendFactor::Zero:
+          src_factor = _mm_setzero_si128();
+          break;
+        case SrcBlendFactor::One:
+          src_factor = ones;
+          break;
+        case SrcBlendFactor::DstClr:
+          src_factor = dst;
+          break;
+        case SrcBlendFactor::InvDstClr:
+          src_factor = _mm_xor_si128(dst, ones);
+          break;
+        case SrcBlendFactor::SrcAlpha:
+          src_factor = src_alpha;
+          break;
+        case SrcBlendFactor::InvSrcAlpha:
+          src_factor = _mm_xor_si128(src_alpha, ones);
+          break;
+        case SrcBlendFactor::DstAlpha:
+          src_factor = dst_alpha;
+          break;
+        case SrcBlendFactor::InvDstAlpha:
+        default:
+          src_factor = _mm_xor_si128(dst_alpha, ones);
+          break;
+        }
+        __m128i dst_factor;
+        switch (bp.blendmode.dst_factor)
+        {
+        case DstBlendFactor::Zero:
+          dst_factor = _mm_setzero_si128();
+          break;
+        case DstBlendFactor::One:
+          dst_factor = ones;
+          break;
+        case DstBlendFactor::SrcClr:
+          dst_factor = src;
+          break;
+        case DstBlendFactor::InvSrcClr:
+          dst_factor = _mm_xor_si128(src, ones);
+          break;
+        case DstBlendFactor::SrcAlpha:
+          dst_factor = src_alpha;
+          break;
+        case DstBlendFactor::InvSrcAlpha:
+          dst_factor = _mm_xor_si128(src_alpha, ones);
+          break;
+        case DstBlendFactor::DstAlpha:
+          dst_factor = dst_alpha;
+          break;
+        case DstBlendFactor::InvDstAlpha:
+        default:
+          dst_factor = _mm_xor_si128(dst_alpha, ones);
+          break;
+        }
+        // (src * sf + dst * df) >> 8 with each factor + its top bit (0 to 256), clamped to 255
+        const __m128i zero = _mm_setzero_si128();
+        const auto widen_factor = [](__m128i f) { return _mm_add_epi16(f, _mm_srli_epi16(f, 7)); };
+        const __m128i sf_lo = widen_factor(_mm_unpacklo_epi8(src_factor, zero));
+        const __m128i sf_hi = widen_factor(_mm_unpackhi_epi8(src_factor, zero));
+        const __m128i df_lo = widen_factor(_mm_unpacklo_epi8(dst_factor, zero));
+        const __m128i df_hi = widen_factor(_mm_unpackhi_epi8(dst_factor, zero));
+        const __m128i s_lo = _mm_unpacklo_epi8(src, zero);
+        const __m128i s_hi = _mm_unpackhi_epi8(src, zero);
+        const __m128i d_lo = _mm_unpacklo_epi8(dst, zero);
+        const __m128i d_hi = _mm_unpackhi_epi8(dst, zero);
+        const auto sums = [](__m128i s, __m128i d, __m128i sf, __m128i df, bool high) {
+          const __m128i colors = high ? _mm_unpackhi_epi16(s, d) : _mm_unpacklo_epi16(s, d);
+          const __m128i factors = high ? _mm_unpackhi_epi16(sf, df) : _mm_unpacklo_epi16(sf, df);
+          return _mm_srli_epi32(_mm_madd_epi16(colors, factors), 8);
+        };
+        const __m128i r0 = sums(s_lo, d_lo, sf_lo, df_lo, false);
+        const __m128i r1 = sums(s_lo, d_lo, sf_lo, df_lo, true);
+        const __m128i r2 = sums(s_hi, d_hi, sf_hi, df_hi, false);
+        const __m128i r3 = sums(s_hi, d_hi, sf_hi, df_hi, true);
+        result = _mm_packus_epi16(_mm_packs_epi32(r0, r1), _mm_packs_epi32(r2, r3));
+      }
+    }
+    else if (bp.blendmode.logic_op_enable)
+    {
+      // LogicBlend
+      switch (bp.blendmode.logic_mode)
+      {
+      case LogicOp::Clear:
+        result = _mm_setzero_si128();
+        break;
+      case LogicOp::And:
+        result = _mm_and_si128(src, dst);
+        break;
+      case LogicOp::AndReverse:
+        result = _mm_andnot_si128(dst, src);
+        break;
+      case LogicOp::Copy:
+        result = src;
+        break;
+      case LogicOp::AndInverted:
+        result = _mm_andnot_si128(src, dst);
+        break;
+      case LogicOp::NoOp:
+        result = dst;
+        break;
+      case LogicOp::Xor:
+        result = _mm_xor_si128(src, dst);
+        break;
+      case LogicOp::Or:
+        result = _mm_or_si128(src, dst);
+        break;
+      case LogicOp::Nor:
+        result = _mm_xor_si128(_mm_or_si128(src, dst), ones);
+        break;
+      case LogicOp::Equiv:
+        result = _mm_xor_si128(_mm_xor_si128(src, dst), ones);
+        break;
+      case LogicOp::Invert:
+        result = _mm_xor_si128(dst, ones);
+        break;
+      case LogicOp::OrReverse:
+        result = _mm_or_si128(src, _mm_xor_si128(dst, ones));
+        break;
+      case LogicOp::CopyInverted:
+        result = _mm_xor_si128(src, ones);
+        break;
+      case LogicOp::OrInverted:
+        result = _mm_or_si128(_mm_xor_si128(src, ones), dst);
+        break;
+      case LogicOp::Nand:
+        result = _mm_xor_si128(_mm_and_si128(src, dst), ones);
+        break;
+      case LogicOp::Set:
+      default:
+        result = ones;
+        break;
+      }
+    }
+    else
+    {
+      result = src;
+    }
+
+    if (bp.dstalpha.enable)
+    {
+      result = _mm_or_si128(_mm_andnot_si128(_mm_set1_epi32(0xff), result),
+                            _mm_set1_epi32(static_cast<s32>(bp.dstalpha.alpha.Value())));
+    }
+
+    __m128i updated;
+    if (bp.blendmode.color_update)
+    {
+      if (bp.blendmode.dither && rgba6)
+      {
+        // Dither: the color channels, with the 2x2 Bayer matrix value of each pixel (x and y
+        // are even). Every step stays within a byte.
+        const __m128i dither = _mm_setr_epi32(0, 0x02020200, 0x03030300, 0x01010100);
+        const __m128i rgb = _mm_and_si128(result, _mm_set1_epi32(static_cast<s32>(0xffffff00)));
+        const __m128i top_bits = _mm_and_si128(_mm_srli_epi32(rgb, 6), _mm_set1_epi32(0x03030300));
+        const __m128i dithered = _mm_and_si128(_mm_add_epi32(_mm_sub_epi32(rgb, top_bits), dither),
+                                               _mm_set1_epi32(0xfcfcfc00));
+        result = _mm_or_si128(_mm_and_si128(result, _mm_set1_epi32(0xff)), dithered);
+      }
+      if (rgba6)
+      {
+        __m128i value = _mm_or_si128(
+            _mm_or_si128(_mm_and_si128(_mm_srli_epi32(result, 4), _mm_set1_epi32(0x00000fc0)),
+                         _mm_and_si128(_mm_srli_epi32(result, 6), _mm_set1_epi32(0x0003f000))),
+            _mm_and_si128(_mm_srli_epi32(result, 8), _mm_set1_epi32(0x00fc0000)));
+        if (bp.blendmode.alpha_update)
+        {
+          value = _mm_or_si128(value, _mm_and_si128(_mm_srli_epi32(result, 2), six_bits));
+        }
+        else
+        {
+          value = _mm_or_si128(value, _mm_and_si128(old, six_bits));
+        }
+        updated = value;
+      }
+      else
+      {
+        updated = _mm_srli_epi32(result, 8);
+      }
+    }
+    else if (bp.blendmode.alpha_update)
+    {
+      if (!rgba6)
+        return;
+      updated = _mm_or_si128(_mm_andnot_si128(six_bits, old),
+                             _mm_and_si128(_mm_srli_epi32(result, 2), six_bits));
+    }
+    else
+    {
+      return;
+    }
+
+    const __m128i lane_bits = _mm_setr_epi32(1, 2, 4, 8);
+    const __m128i in_mask = _mm_cmpeq_epi32(
+        _mm_and_si128(_mm_set1_epi32(static_cast<s32>(mask)), lane_bits), lane_bits);
+    updated = _mm_blendv_epi8(old, updated, in_mask);
+    _mm_storel_epi64(reinterpret_cast<__m128i*>(row0), updated);
+    _mm_storel_epi64(reinterpret_cast<__m128i*>(row1), _mm_unpackhi_epi64(updated, updated));
+    return;
+  }
+#endif
+
+  for (u32 i = 0; i < 4; i++)
+  {
+    if ((mask >> i) & 1)
+    {
+      u8 color[4];
+      std::memcpy(color, colors[i], sizeof(color));
+      BlendTev(bp, static_cast<u16>(x + (i & 1)), static_cast<u16>(y + (i >> 1)), color);
+    }
+  }
+}
+
+u32 ZCompareBlock(const BPMemory& bp, u16 x, u16 y, const s32* z, u32 mask)
+{
+#if defined(_M_X86_64)
+  const PixelFormat format = bp.zcontrol.pixel_format;
+  const CompareMode func = bp.zmode.func;
+  // The formats whose depth is the 24 bits of the pixel (see GetPixelDepth, SetPixelDepth).
+  if (format == PixelFormat::RGB8_Z24 || format == PixelFormat::RGBA6_Z24 ||
+      format == PixelFormat::Z24 || format == PixelFormat::RGB565_Z16)
+  {
+    u32* const row0 = &efb[GetDepthOffset(x, y)];
+    u32* const row1 = &efb[GetDepthOffset(x, y + 1)];
+    const __m128i depth =
+        _mm_unpacklo_epi64(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(row0)),
+                           _mm_loadl_epi64(reinterpret_cast<const __m128i*>(row1)));
+    const __m128i z_values = _mm_loadu_si128(reinterpret_cast<const __m128i*>(z));
+    // Unsigned comparisons, as in ZCompare.
+    const __m128i bias = _mm_set1_epi32(INT32_MIN);
+    const __m128i z_biased = _mm_xor_si128(z_values, bias);
+    const __m128i depth_biased = _mm_xor_si128(depth, bias);
+    const __m128i less = _mm_cmpgt_epi32(depth_biased, z_biased);
+    const __m128i greater = _mm_cmpgt_epi32(z_biased, depth_biased);
+    const __m128i equal = _mm_cmpeq_epi32(z_values, depth);
+    const __m128i ones = _mm_set1_epi32(-1);
+    __m128i pass;
+    switch (func)
+    {
+    case CompareMode::Never:
+      pass = _mm_setzero_si128();
+      break;
+    case CompareMode::Less:
+      pass = less;
+      break;
+    case CompareMode::Equal:
+      pass = equal;
+      break;
+    case CompareMode::LEqual:
+      pass = _mm_xor_si128(greater, ones);
+      break;
+    case CompareMode::Greater:
+      pass = greater;
+      break;
+    case CompareMode::NEqual:
+      pass = _mm_xor_si128(equal, ones);
+      break;
+    case CompareMode::GEqual:
+      pass = _mm_xor_si128(less, ones);
+      break;
+    case CompareMode::Always:
+    default:
+      // (CompareMode has no other values.)
+      pass = ones;
+      break;
+    }
+    const __m128i lane_bits = _mm_setr_epi32(1, 2, 4, 8);
+    const __m128i in_mask = _mm_cmpeq_epi32(
+        _mm_and_si128(_mm_set1_epi32(static_cast<s32>(mask)), lane_bits), lane_bits);
+    pass = _mm_and_si128(pass, in_mask);
+    const u32 pass_bits = static_cast<u32>(_mm_movemask_ps(_mm_castsi128_ps(pass)));
+
+    if (pass_bits != 0 && bp.zmode.update_enable)
+    {
+      const __m128i updated =
+          _mm_blendv_epi8(depth, _mm_and_si128(z_values, _mm_set1_epi32(0x00ffffff)), pass);
+      _mm_storel_epi64(reinterpret_cast<__m128i*>(row0), updated);
+      _mm_storel_epi64(reinterpret_cast<__m128i*>(row1), _mm_unpackhi_epi64(updated, updated));
+    }
+    return pass_bits;
+  }
+#endif
+
+  u32 pass_bits = 0;
+  for (u32 i = 0; i < 4; i++)
+  {
+    if (((mask >> i) & 1) != 0 && ZCompare(bp, static_cast<u16>(x + (i & 1)),
+                                           static_cast<u16>(y + (i >> 1)), static_cast<u32>(z[i])))
+    {
+      pass_bits |= 1u << i;
+    }
+  }
+  return pass_bits;
+}
+
+void ReadBlockRaw(u16 x, u16 y, u32* values)
+{
+  for (u32 i = 0; i < 4; i++)
+  {
+    const u16 px = static_cast<u16>(x + (i & 1));
+    const u16 py = static_cast<u16>(y + (i >> 1));
+    values[i] = efb[GetColorOffset(px, py)];
+    values[4 + i] = efb[GetDepthOffset(px, py)];
+  }
+}
+
+void WriteBlockRaw(u16 x, u16 y, const u32* values)
+{
+  for (u32 i = 0; i < 4; i++)
+  {
+    const u16 px = static_cast<u16>(x + (i & 1));
+    const u16 py = static_cast<u16>(y + (i >> 1));
+    efb[GetColorOffset(px, py)] = values[i];
+    efb[GetDepthOffset(px, py)] = values[4 + i];
+  }
+}
+
 u32 GetPerfQueryResult(PerfQueryType type)
 {
   return perf_values[type];

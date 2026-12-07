@@ -40,11 +40,23 @@ enum
 
 // does full blending of an incoming pixel
 void BlendTev(const BPMemory& bp, u16 x, u16 y, u8* color);
+// BlendTev for the pixels (x + (i & 1), y + (i >> 1)) of a 2x2 block (x and y even) whose bit i
+// is set in mask, with colors[i].
+void BlendTevBlock(const BPMemory& bp, u16 x, u16 y, const u8 (*colors)[4], u32 mask);
 
 // compare z at location x,y
 // writes it if it passes
 // returns result of compare.
 bool ZCompare(const BPMemory& bp, u16 x, u16 y, u32 z);
+
+// ZCompare for the pixels (x + (i & 1), y + (i >> 1)) of a 2x2 block (x and y even) whose bit i
+// is set in mask, with z[i]: returns the bits of the pixels that pass.
+u32 ZCompareBlock(const BPMemory& bp, u16 x, u16 y, const s32* z, u32 mask);
+
+// The stored colors (values[0-3]) and depths (values[4-7]) of the pixels of a 2x2 block, in the
+// order (x, y), (x + 1, y), (x, y + 1), (x + 1, y + 1). For checking (see Rasterizer).
+void ReadBlockRaw(u16 x, u16 y, u32* values);
+void WriteBlockRaw(u16 x, u16 y, const u32* values);
 
 // sets the color and alpha
 void SetColor(u16 x, u16 y, u8* color);

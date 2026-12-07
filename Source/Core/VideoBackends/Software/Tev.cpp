@@ -4,12 +4,16 @@
 #include "VideoBackends/Software/Tev.h"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstddef>
+#include <cstdlib>
 #include <cstring>
 
 #include "Common/Assert.h"
+#include "Common/CPUDetect.h"
 #include "Common/CommonTypes.h"
+#include "Common/Inline.h"
 #include "Common/Intrinsics.h"
 
 #include "Core/System.h"
@@ -421,6 +425,10 @@ void Tev::Draw()
   ASSERT(Position[0] >= 0 && Position[0] < s32(EFB_WIDTH));
   ASSERT(Position[1] >= 0 && Position[1] < s32(EFB_HEIGHT));
 
+#if defined(_M_X86_64)
+  // (A batch is drawn either with Draw or with DrawBlock, and SetBatchState writes the state.)
+  DEBUG_ASSERT(!m_block_pixels);
+#endif
   counters.tev_pixels_in++;
 
   const BatchState& state = *m_state;
@@ -736,6 +744,73 @@ void Tev::Draw()
   u8 output[4] = {(u8)Reg[alpha_index].a, (u8)Reg[color_index].b, (u8)Reg[color_index].g,
                   (u8)Reg[color_index].r};
 
+  DrawOutput(bp, output, Position, RawTexColor);
+}
+
+DOLPHIN_FORCE_INLINE s32 Tev::ScalarFogInt(const BPMemory& bp, const s32* position)
+{
+  float ze;
+
+  if (bp.fog.c_proj_fsel.proj == FogProjection::Perspective)
+  {
+    // perspective
+    // ze = A/(B - (Zs >> B_SHF))
+    const s32 denom = bp.fog.b_magnitude - (position[2] >> bp.fog.b_shift);
+    // in addition downscale magnitude and zs to 0.24 bits
+    ze = (m_fog_a * 16777215.0f) / static_cast<float>(denom);
+  }
+  else
+  {
+    // orthographic
+    // ze = a*Zs
+    // in addition downscale zs to 0.24 bits
+    ze = m_fog_a * (static_cast<float>(position[2]) / 16777215.0f);
+  }
+
+  if (bp.fogRange.Base.Enabled)
+  {
+    // The adjustment only depends on x within a batch.
+    FogAdjust& adjust = m_fog_adjust[position[0]];
+    if (adjust.epoch != m_fog_epoch)
+    {
+      adjust.factor = CalculateFogAdjust(position[0]);
+      adjust.epoch = m_fog_epoch;
+    }
+    ze *= adjust.factor;  // NOTE: This is basically dividing by a cosine (hidden behind
+                          // GXInitFogAdjTable): 1/cos = c/b = sqrt(a^2+b^2)/b
+  }
+
+  ze -= m_fog_c;
+
+  // clamp 0 to 1
+  float fog = std::clamp(ze, 0.f, 1.f);
+
+  switch (bp.fog.c_proj_fsel.fsel)
+  {
+  case FogType::Exp:
+    fog = 1.0f - pow(2.0f, -8.0f * fog);
+    break;
+  case FogType::ExpSq:
+    fog = 1.0f - pow(2.0f, -8.0f * fog * fog);
+    break;
+  case FogType::BackwardsExp:
+    fog = 1.0f - fog;
+    fog = pow(2.0f, -8.0f * fog);
+    break;
+  case FogType::BackwardsExpSq:
+    fog = 1.0f - fog;
+    fog = pow(2.0f, -8.0f * fog * fog);
+    break;
+  default:
+    break;
+  }
+
+  return static_cast<s32>((u32)(fog * 256));
+}
+
+DOLPHIN_FORCE_INLINE void Tev::DrawOutput(const BPMemory& bp, u8* output, s32* position,
+                                          TevColor raw_tex_color, s32 fog_int)
+{
   if (!m_alpha_pass[output[ALP_C]])
     return;
 
@@ -746,85 +821,32 @@ void Tev::Draw()
     switch (bp.ztex2.type)
     {
     case ZTexFormat::U8:
-      ztex += RawTexColor[ALP_C];
+      ztex += raw_tex_color[ALP_C];
       break;
     case ZTexFormat::U16:
-      ztex += RawTexColor[ALP_C] << 8 | RawTexColor[RED_C];
+      ztex += raw_tex_color[ALP_C] << 8 | raw_tex_color[RED_C];
       break;
     case ZTexFormat::U24:
-      ztex += RawTexColor[RED_C] << 16 | RawTexColor[GRN_C] << 8 | RawTexColor[BLU_C];
+      ztex += raw_tex_color[RED_C] << 16 | raw_tex_color[GRN_C] << 8 | raw_tex_color[BLU_C];
       break;
     default:
       PanicAlertFmt("Invalid ztex format {}", bp.ztex2.type);
     }
 
     if (bp.ztex2.op == ZTexOp::Add)
-      ztex += Position[2];
+      ztex += position[2];
 
-    Position[2] = ztex & 0x00ffffff;
+    position[2] = ztex & 0x00ffffff;
   }
 
   // fog
   if (bp.fog.c_proj_fsel.fsel != FogType::Off)
   {
-    float ze;
-
-    if (bp.fog.c_proj_fsel.proj == FogProjection::Perspective)
-    {
-      // perspective
-      // ze = A/(B - (Zs >> B_SHF))
-      const s32 denom = bp.fog.b_magnitude - (Position[2] >> bp.fog.b_shift);
-      // in addition downscale magnitude and zs to 0.24 bits
-      ze = (m_fog_a * 16777215.0f) / static_cast<float>(denom);
-    }
-    else
-    {
-      // orthographic
-      // ze = a*Zs
-      // in addition downscale zs to 0.24 bits
-      ze = m_fog_a * (static_cast<float>(Position[2]) / 16777215.0f);
-    }
-
-    if (bp.fogRange.Base.Enabled)
-    {
-      // The adjustment only depends on x within a batch.
-      FogAdjust& adjust = m_fog_adjust[Position[0]];
-      if (adjust.epoch != m_fog_epoch)
-      {
-        adjust.factor = CalculateFogAdjust(Position[0]);
-        adjust.epoch = m_fog_epoch;
-      }
-      ze *= adjust.factor;  // NOTE: This is basically dividing by a cosine (hidden behind
-                            // GXInitFogAdjTable): 1/cos = c/b = sqrt(a^2+b^2)/b
-    }
-
-    ze -= m_fog_c;
-
-    // clamp 0 to 1
-    float fog = std::clamp(ze, 0.f, 1.f);
-
-    switch (bp.fog.c_proj_fsel.fsel)
-    {
-    case FogType::Exp:
-      fog = 1.0f - pow(2.0f, -8.0f * fog);
-      break;
-    case FogType::ExpSq:
-      fog = 1.0f - pow(2.0f, -8.0f * fog * fog);
-      break;
-    case FogType::BackwardsExp:
-      fog = 1.0f - fog;
-      fog = pow(2.0f, -8.0f * fog);
-      break;
-    case FogType::BackwardsExpSq:
-      fog = 1.0f - fog;
-      fog = pow(2.0f, -8.0f * fog * fog);
-      break;
-    default:
-      break;
-    }
+    if (fog_int < 0)
+      fog_int = ScalarFogInt(bp, position);
 
     // lerp from output to fog color
-    const u32 fogInt = (u32)(fog * 256);
+    const u32 fogInt = static_cast<u32>(fog_int);
     const u32 invFog = 256 - fogInt;
 
     output[RED_C] = (output[RED_C] * invFog + fogInt * bp.fog.color.r) >> 8;
@@ -837,7 +859,7 @@ void Tev::Draw()
     // TODO: Check against hw if these values get incremented even if depth testing is disabled
     IncPerfCounterQuadCount(PQ_ZCOMP_INPUT);
 
-    if (!EfbInterface::ZCompare(bp, Position[0], Position[1], Position[2]))
+    if (!EfbInterface::ZCompare(bp, position[0], position[1], position[2]))
       return;
 
     IncPerfCounterQuadCount(PQ_ZCOMP_OUTPUT);
@@ -846,16 +868,336 @@ void Tev::Draw()
   // The GC/Wii GPU rasterizes in 2x2 pixel groups, so bounding box values will be rounded to the
   // extents of these groups, rather than the exact pixel.
   counters.bbox_updated = true;
-  counters.bbox_left = std::min(counters.bbox_left, static_cast<u16>(Position[0] & ~1));
-  counters.bbox_right = std::max(counters.bbox_right, static_cast<u16>(Position[0] | 1));
-  counters.bbox_top = std::min(counters.bbox_top, static_cast<u16>(Position[1] & ~1));
-  counters.bbox_bottom = std::max(counters.bbox_bottom, static_cast<u16>(Position[1] | 1));
+  counters.bbox_left = std::min(counters.bbox_left, static_cast<u16>(position[0] & ~1));
+  counters.bbox_right = std::max(counters.bbox_right, static_cast<u16>(position[0] | 1));
+  counters.bbox_top = std::min(counters.bbox_top, static_cast<u16>(position[1] & ~1));
+  counters.bbox_bottom = std::max(counters.bbox_bottom, static_cast<u16>(position[1] | 1));
 
   counters.tev_pixels_out++;
   IncPerfCounterQuadCount(PQ_BLEND_INPUT);
 
-  EfbInterface::BlendTev(bp, Position[0], Position[1], output);
+  EfbInterface::BlendTev(bp, position[0], position[1], output);
 }
+
+#if defined(_M_X86_64)
+void Tev::DrawBlock(const BlockPixels& px)
+{
+  const BatchState& state = *m_state;
+  const BPMemory& bp = state.bp;
+  const u32 mask = px.mask;
+  counters.tev_pixels_in += static_cast<u32>(std::popcount(mask));
+
+  const __m128i zero = _mm_setzero_si128();
+  const __m128i byte_mask = _mm_set1_epi32(0xff);
+
+  // The register file (see BlockFile), one pixel per 32-bit lane.
+  __m128i* const file = m_block_file;
+  for (int i = 0; i < 4; i++)
+  {
+    file[BLOCK_REG + 4 * i + 0] = _mm_set1_epi32(m_initial_regs[i].a);
+    file[BLOCK_REG + 4 * i + 1] = _mm_set1_epi32(m_initial_regs[i].b);
+    file[BLOCK_REG + 4 * i + 2] = _mm_set1_epi32(m_initial_regs[i].g);
+    file[BLOCK_REG + 4 * i + 3] = _mm_set1_epi32(m_initial_regs[i].r);
+  }
+
+  // Byte i of each lane.
+  const auto channel = [&byte_mask](__m128i texels, u32 i) {
+    return _mm_and_si128(_mm_srl_epi32(texels, _mm_cvtsi32_si128(static_cast<int>(8 * i))),
+                         byte_mask);
+  };
+
+  // CombineChannel and the clamp, for 4 pixels: the same integer operations.
+  const auto combine = [&](__m128i a_in, __m128i b_in, __m128i c_in, __m128i d_in,
+                           const CombinerProgram& p) {
+    const __m128i a = _mm_and_si128(a_in, byte_mask);
+    const __m128i b = _mm_and_si128(b_in, byte_mask);
+    const __m128i c8 = _mm_and_si128(c_in, byte_mask);
+    const __m128i d = _mm_srai_epi32(_mm_slli_epi32(d_in, 21), 21);
+    const __m128i c = _mm_add_epi32(c8, _mm_srli_epi32(c8, 7));
+    const __m128i lshift = _mm_cvtsi32_si128(p.lshift);
+
+    // a * (256 - c) + b * c, with every factor in 16 bits
+    const __m128i ab = _mm_or_si128(a, _mm_slli_epi32(b, 16));
+    const __m128i weights =
+        _mm_or_si128(_mm_sub_epi32(_mm_set1_epi32(256), c), _mm_slli_epi32(c, 16));
+    __m128i temp = _mm_madd_epi16(ab, weights);
+    temp = _mm_sll_epi32(temp, lshift);
+    temp = _mm_add_epi32(temp, _mm_set1_epi32(p.round));
+    temp = _mm_srai_epi32(temp, 8);
+    if (p.sub)
+      temp = _mm_sub_epi32(zero, temp);
+
+    __m128i result =
+        _mm_add_epi32(_mm_sll_epi32(_mm_add_epi32(d, _mm_set1_epi32(p.bias)), lshift), temp);
+    result = _mm_sra_epi32(result, _mm_cvtsi32_si128(p.rshift));
+    // truncate to s16, then clamp
+    result = _mm_srai_epi32(_mm_slli_epi32(result, 16), 16);
+    if (p.clamp)
+      return _mm_min_epi32(_mm_max_epi32(result, zero), _mm_set1_epi32(255));
+    return _mm_min_epi32(_mm_max_epi32(result, _mm_set1_epi32(-1024)), _mm_set1_epi32(1023));
+  };
+
+  const unsigned int num_tev_stages = bp.genMode.numtevstages;
+  const bool has_texgens = bp.genMode.numtexgens > 0;
+  bool any_tex = false;
+  __m128i raw_tex = zero;
+  for (unsigned int stageNum = 0; stageNum <= num_tev_stages; stageNum++)
+  {
+    const StageProgram& stage = m_stages[stageNum];
+
+    if (stage.tex_enable)
+    {
+      // It seems like the result is always black when no tex coords are enabled (see Draw).
+      const __m128i texels =
+          has_texgens ?
+              TextureSampler::Sample4(state, px.s[stage.texcoord], px.t[stage.texcoord],
+                                      TextureLod[stageNum], TextureLinear[stageNum], stage.texmap) :
+              zero;
+      any_tex = true;
+      raw_tex = texels;
+      file[BLOCK_TEX + 0] = channel(texels, stage.tex_swap[3]);
+      file[BLOCK_TEX + 1] = channel(texels, stage.tex_swap[2]);
+      file[BLOCK_TEX + 2] = channel(texels, stage.tex_swap[1]);
+      file[BLOCK_TEX + 3] = channel(texels, stage.tex_swap[0]);
+    }
+
+    if (stage.ras_chan == RasColorChan::Zero)
+    {
+      file[BLOCK_RAS + 0] = zero;
+      file[BLOCK_RAS + 1] = zero;
+      file[BLOCK_RAS + 2] = zero;
+      file[BLOCK_RAS + 3] = zero;
+    }
+    else
+    {
+      const __m128i* color = px.color[stage.ras_chan == RasColorChan::Color0 ? 0 : 1];
+      file[BLOCK_RAS + 0] = color[stage.ras_swap[3]];
+      file[BLOCK_RAS + 1] = color[stage.ras_swap[2]];
+      file[BLOCK_RAS + 2] = color[stage.ras_swap[1]];
+      file[BLOCK_RAS + 3] = color[stage.ras_swap[0]];
+    }
+
+    for (u32 i = 0; i < stage.num_block_consts; i++)
+      file[BLOCK_CONST + i] = _mm_set1_epi32(stage.block_consts[i]);
+
+    // Read every input before writing any register (inputs may alias the destinations).
+    const auto& ci = stage.block_color_in;
+    const auto& ai = stage.block_alpha_in;
+    const __m128i alpha = combine(file[ai[0]], file[ai[1]], file[ai[2]], file[ai[3]], stage.alpha);
+    const __m128i blue = combine(file[ci[0]], file[ci[3]], file[ci[6]], file[ci[9]], stage.color);
+    const __m128i green = combine(file[ci[1]], file[ci[4]], file[ci[7]], file[ci[10]], stage.color);
+    const __m128i red = combine(file[ci[2]], file[ci[5]], file[ci[8]], file[ci[11]], stage.color);
+    const u32 cdest = BLOCK_REG + 4 * static_cast<u32>(stage.color.dest);
+    file[cdest + 1] = blue;
+    file[cdest + 2] = green;
+    file[cdest + 3] = red;
+    file[BLOCK_REG + 4 * static_cast<u32>(stage.alpha.dest)] = alpha;
+  }
+
+  const StageProgram& last = m_stages[num_tev_stages];
+  const u32 cdest = BLOCK_REG + 4 * static_cast<u32>(last.color.dest);
+  const u32 adest = BLOCK_REG + 4 * static_cast<u32>(last.alpha.dest);
+  const s32* out_a = reinterpret_cast<const s32*>(&file[adest]);
+  m_block_raw_tex = raw_tex;
+
+  // The rest of the state that drawing the last pixel with Draw would leave is written when
+  // needed (Position is set below).
+  m_block_pixels = &px;
+  m_block_lane = 31 - std::countl_zero(mask);
+  m_block_any_tex = any_tex;
+  m_block_texcoord = last.texcoord;
+  m_block_colchans = static_cast<u8>(bp.genMode.numcolchans);
+  m_block_texgens = static_cast<u8>(bp.genMode.numtexgens);
+  m_block_konst = last.konst;
+
+  // What DrawOutput does for each pixel, for all of them at once where the pixels don't depend
+  // on each other (each pixel only touches its own place in the EFB). There's no z texture.
+  const int last_lane = 31 - std::countl_zero(mask);
+  Position[0] = px.x + (last_lane & 1);
+  Position[1] = px.y + (last_lane >> 1);
+  Position[2] = px.z[last_lane];
+
+  // alpha test
+  u32 pass = 0;
+  for (u32 m = mask; m != 0; m &= m - 1)
+  {
+    const int i = std::countr_zero(m);
+    if (m_alpha_pass[static_cast<u8>(out_a[i])])
+      pass |= 1u << i;
+  }
+  if (pass == 0)
+    return;
+
+  // fog
+  alignas(16) u8 output[4][4];
+  {
+    __m128i a = _mm_and_si128(file[adest], byte_mask);
+    __m128i b = _mm_and_si128(file[cdest + 1], byte_mask);
+    __m128i g = _mm_and_si128(file[cdest + 2], byte_mask);
+    __m128i r = _mm_and_si128(file[cdest + 3], byte_mask);
+    if (bp.fog.c_proj_fsel.fsel != FogType::Off)
+    {
+      s32* const fog_int = m_block_fog;
+      if (!BlockFog(px, fog_int))
+      {
+        for (int i = 0; i < 4; i++)
+        {
+          const s32 position[3] = {px.x + (i & 1), px.y + (i >> 1), px.z[i]};
+          fog_int[i] = ScalarFogInt(bp, position);
+        }
+      }
+      // (output * (256 - fog) + fog * fog color) >> 8, all of it in 32 bits
+      const __m128i fog = _mm_load_si128(reinterpret_cast<const __m128i*>(fog_int));
+      const __m128i inv_fog = _mm_sub_epi32(_mm_set1_epi32(256), fog);
+      const auto lerp = [&](__m128i value, u32 fog_color) {
+        return _mm_and_si128(
+            _mm_srli_epi32(_mm_add_epi32(_mm_mullo_epi32(value, inv_fog),
+                                         _mm_mullo_epi32(fog, _mm_set1_epi32(fog_color))),
+                           8),
+            byte_mask);
+      };
+      r = lerp(r, bp.fog.color.r);
+      g = lerp(g, bp.fog.color.g);
+      b = lerp(b, bp.fog.color.b);
+    }
+    // bytes a, b, g, r of each pixel
+    const __m128i packed = _mm_or_si128(_mm_or_si128(a, _mm_slli_epi32(b, 8)),
+                                        _mm_or_si128(_mm_slli_epi32(g, 16), _mm_slli_epi32(r, 24)));
+    _mm_store_si128(reinterpret_cast<__m128i*>(output), packed);
+  }
+
+  if (bp.GetEmulatedZ() == EmulatedZ::Late)
+  {
+    // TODO: Check against hw if these values get incremented even if depth testing is disabled
+    counters.perf_quad_calls[PQ_ZCOMP_INPUT] += static_cast<u32>(std::popcount(pass));
+    pass =
+        EfbInterface::ZCompareBlock(bp, static_cast<u16>(px.x), static_cast<u16>(px.y), px.z, pass);
+    if (pass == 0)
+      return;
+    counters.perf_quad_calls[PQ_ZCOMP_OUTPUT] += static_cast<u32>(std::popcount(pass));
+  }
+
+  // The GC/Wii GPU rasterizes in 2x2 pixel groups, so bounding box values will be rounded to the
+  // extents of these groups, rather than the exact pixel (which for a block at even x and y are
+  // the same for all of its pixels).
+  counters.bbox_updated = true;
+  counters.bbox_left = std::min(counters.bbox_left, static_cast<u16>(px.x & ~1));
+  counters.bbox_right = std::max(counters.bbox_right, static_cast<u16>(px.x | 1));
+  counters.bbox_top = std::min(counters.bbox_top, static_cast<u16>(px.y & ~1));
+  counters.bbox_bottom = std::max(counters.bbox_bottom, static_cast<u16>(px.y | 1));
+
+  const u32 passed = static_cast<u32>(std::popcount(pass));
+  counters.tev_pixels_out += passed;
+  counters.perf_quad_calls[PQ_BLEND_INPUT] += passed;
+
+  EfbInterface::BlendTevBlock(bp, static_cast<u16>(px.x), static_cast<u16>(px.y), output, pass);
+}
+
+bool Tev::SameCarryState(const Tev& other) const
+{
+  const auto same = [](const auto& a, const auto& b) {
+    static_assert(sizeof(a) == sizeof(b));
+    return std::memcmp(&a, &b, sizeof(a)) == 0;
+  };
+  return same(Reg, other.Reg) && same(RawTexColor, other.RawTexColor) &&
+         same(TexColor, other.TexColor) && same(RasColor, other.RasColor) &&
+         same(StageKonst, other.StageKonst) && AlphaBump == other.AlphaBump &&
+         TexCoord.s == other.TexCoord.s && TexCoord.t == other.TexCoord.t &&
+         same(Position, other.Position) && same(Color, other.Color) &&
+         std::equal(std::begin(Uv), std::end(Uv), std::begin(other.Uv),
+                    [](const TextureCoordinateType& a, const TextureCoordinateType& b) {
+                      return a.s == b.s && a.t == b.t;
+                    });
+}
+
+bool Tev::BlockFog(const BlockPixels& px, s32* fog_int)
+{
+  const BPMemory& bp = m_state->bp;
+  // Only linear fog (and the invalid modes, which act like it): the others use pow.
+  const FogType fsel = bp.fog.c_proj_fsel.fsel;
+  if (fsel != FogType::Linear && static_cast<u32>(fsel) != 1 && static_cast<u32>(fsel) != 3)
+    return false;
+
+  const __m128i z = _mm_loadu_si128(reinterpret_cast<const __m128i*>(px.z));
+  __m128 ze;
+  if (bp.fog.c_proj_fsel.proj == FogProjection::Perspective)
+  {
+    // Same operations as DrawOutput: denom = b_magnitude - (z >> b_shift), with the u32
+    // subtraction wrapping as it does there.
+    if (bp.fog.b_shift >= 32)
+      return false;
+    const __m128i denom = _mm_sub_epi32(_mm_set1_epi32(static_cast<s32>(bp.fog.b_magnitude)),
+                                        _mm_sra_epi32(z, _mm_cvtsi32_si128(bp.fog.b_shift)));
+    ze = _mm_div_ps(_mm_set1_ps(m_fog_a * 16777215.0f), _mm_cvtepi32_ps(denom));
+  }
+  else
+  {
+    ze = _mm_mul_ps(_mm_set1_ps(m_fog_a), _mm_div_ps(_mm_cvtepi32_ps(z), _mm_set1_ps(16777215.0f)));
+  }
+
+  if (bp.fogRange.Base.Enabled)
+  {
+    float factor[2];
+    for (int i = 0; i < 2; i++)
+    {
+      FogAdjust& adjust = m_fog_adjust[px.x + i];
+      if (adjust.epoch != m_fog_epoch)
+      {
+        adjust.factor = CalculateFogAdjust(px.x + i);
+        adjust.epoch = m_fog_epoch;
+      }
+      factor[i] = adjust.factor;
+    }
+    ze = _mm_mul_ps(ze, _mm_setr_ps(factor[0], factor[1], factor[0], factor[1]));
+  }
+
+  ze = _mm_sub_ps(ze, _mm_set1_ps(m_fog_c));
+  // NaN would go through std::clamp; leave that to DrawOutput.
+  if (_mm_movemask_ps(_mm_cmpunord_ps(ze, ze)) != 0)
+    return false;
+  const __m128 fog = _mm_min_ps(_mm_max_ps(ze, _mm_setzero_ps()), _mm_set1_ps(1.0f));
+  _mm_store_si128(reinterpret_cast<__m128i*>(fog_int),
+                  _mm_cvttps_epi32(_mm_mul_ps(fog, _mm_set1_ps(256.0f))));
+  return true;
+}
+
+void Tev::ApplyBlockState(const Tev& src)
+{
+  const int lane = src.m_block_lane;
+  const BlockPixels& px = *src.m_block_pixels;
+  const auto value = [lane](const __m128i& v) { return reinterpret_cast<const s32*>(&v)[lane]; };
+  const auto file_color = [&](u32 entry) {
+    return TevColor(static_cast<s16>(value(src.m_block_file[entry])),
+                    static_cast<s16>(value(src.m_block_file[entry + 1])),
+                    static_cast<s16>(value(src.m_block_file[entry + 2])),
+                    static_cast<s16>(value(src.m_block_file[entry + 3])));
+  };
+  for (u32 i = 0; i < 4; i++)
+    Reg.data()[i] = file_color(BLOCK_REG + 4 * i);
+  if (src.m_block_any_tex)
+  {
+    const u32 texel = static_cast<u32>(value(src.m_block_raw_tex));
+    RawTexColor = TevColor(static_cast<s16>(texel >> 24), static_cast<s16>((texel >> 16) & 0xff),
+                           static_cast<s16>((texel >> 8) & 0xff), static_cast<s16>(texel & 0xff));
+    TexColor = file_color(BLOCK_TEX);
+  }
+  RasColor = file_color(BLOCK_RAS);
+  StageKonst = src.m_block_konst;
+  AlphaBump = 0;
+  TexCoord.s = value(px.s[src.m_block_texcoord]);
+  TexCoord.t = value(px.t[src.m_block_texcoord]);
+  for (u32 i = 0; i < src.m_block_colchans; i++)
+  {
+    for (int comp = 0; comp < 4; comp++)
+      Color[i][comp] = static_cast<u8>(value(px.color[i][comp]));
+  }
+  for (u32 i = 0; i < src.m_block_texgens; i++)
+  {
+    Uv[i].s = value(px.s[i]);
+    Uv[i].t = value(px.t[i]);
+  }
+}
+#endif
 
 void Tev::CopyCarryStateFrom(const Tev& other)
 {
@@ -870,10 +1212,23 @@ void Tev::CopyCarryStateFrom(const Tev& other)
   std::memcpy(Position, other.Position, sizeof(Position));
   std::memcpy(Color, other.Color, sizeof(Color));
   std::memcpy(Uv, other.Uv, sizeof(Uv));
+#if defined(_M_X86_64)
+  // The state that other's last block left (see DrawBlock), over the state copied above.
+  m_block_pixels = nullptr;
+  if (other.m_block_pixels)
+    ApplyBlockState(other);
+#endif
 }
 
 void Tev::SetBatchState(const BatchState& state)
 {
+#if defined(_M_X86_64)
+  if (m_block_pixels)
+  {
+    ApplyBlockState(*this);
+    m_block_pixels = nullptr;
+  }
+#endif
   m_state = &state;
   for (int i = 0; i < 4; i++)
   {
@@ -918,6 +1273,20 @@ void Tev::SetBatchState(const BatchState& state)
 void Tev::BuildStagePrograms()
 {
   const BPMemory& bp = m_state->bp;
+
+  // DrawBlock handles batches without indirect stages, compare modes, bump alpha and z textures,
+  // where no stage reads the texture color before a stage has sampled a texture.
+  bool blocks_ok = false;
+#if defined(_M_X86_64)
+  // DOLPHIN_SW_BLOCKS=0 turns DrawBlock off (for comparisons).
+  static const bool s_blocks_enabled = [] {
+    const char* env = std::getenv("DOLPHIN_SW_BLOCKS");
+    return !(env && env[0] == '0');
+  }();
+  blocks_ok = s_blocks_enabled && cpu_info.bSSE4_1 && bp.genMode.numindstages == 0 &&
+              bp.ztex2.op == ZTexOp::Disabled;
+#endif
+  bool tex_sampled = false;
 
   for (unsigned int stageNum = 0; stageNum <= bp.genMode.numtevstages; stageNum++)
   {
@@ -1025,5 +1394,87 @@ void Tev::BuildStagePrograms()
         lanes.hi[lane] = p.clamp ? 255 : 1023;
       }
     }
+
+    // The DrawBlock program.
+    stage.num_block_consts = 0;
+    const auto block_const = [&stage](s16 value) -> u8 {
+      for (u32 i = 0; i < stage.num_block_consts; i++)
+      {
+        if (stage.block_consts[i] == value)
+          return static_cast<u8>(BLOCK_CONST + i);
+      }
+      stage.block_consts[stage.num_block_consts] = value;
+      return static_cast<u8>(BLOCK_CONST + stage.num_block_consts++);
+    };
+    bool reads_tex = false;
+    const std::array<TevColorArg, 4> color_args{cc.a, cc.b, cc.c, cc.d};
+    for (int i = 0; i < 4; i++)
+    {
+      const TevColorArg arg = color_args[i];
+      const u32 value = static_cast<u32>(arg);
+      // channels blue, green, red (file entries a, b, g, r)
+      for (u32 ch = 0; ch < 3; ch++)
+      {
+        u8 entry;
+        if (value < 8)
+          entry = static_cast<u8>(BLOCK_REG + 4 * (value >> 1) + ((value & 1) ? 0 : ch + 1));
+        else if (arg == TevColorArg::TexColor)
+          entry = static_cast<u8>(BLOCK_TEX + ch + 1);
+        else if (arg == TevColorArg::TexAlpha)
+          entry = BLOCK_TEX;
+        else if (arg == TevColorArg::RasColor)
+          entry = static_cast<u8>(BLOCK_RAS + ch + 1);
+        else if (arg == TevColorArg::RasAlpha)
+          entry = BLOCK_RAS;
+        else if (arg == TevColorArg::One)
+          entry = block_const(V1);
+        else if (arg == TevColorArg::Half)
+          entry = block_const(V1_2);
+        else if (arg == TevColorArg::Konst)
+          entry = block_const(ch == 0 ? stage.konst.b : ch == 1 ? stage.konst.g : stage.konst.r);
+        else
+          entry = block_const(V0);
+        stage.block_color_in[3 * i + ch] = entry;
+      }
+      reads_tex |= arg == TevColorArg::TexColor || arg == TevColorArg::TexAlpha;
+    }
+    const std::array<TevAlphaArg, 4> alpha_args{ac.a, ac.b, ac.c, ac.d};
+    for (int i = 0; i < 4; i++)
+    {
+      const TevAlphaArg arg = alpha_args[i];
+      const u32 value = static_cast<u32>(arg);
+      u8 entry;
+      if (value < 4)
+        entry = static_cast<u8>(BLOCK_REG + 4 * value);
+      else if (arg == TevAlphaArg::TexAlpha)
+        entry = BLOCK_TEX;
+      else if (arg == TevAlphaArg::RasAlpha)
+        entry = BLOCK_RAS;
+      else if (arg == TevAlphaArg::Konst)
+        entry = block_const(stage.konst.a);
+      else
+        entry = block_const(V0);
+      stage.block_alpha_in[i] = entry;
+      reads_tex |= arg == TevAlphaArg::TexAlpha;
+    }
+
+    if (stage.tex_enable)
+    {
+      tex_sampled = true;
+      const TexMode0& tm0 = bp.tex.GetUnit(stage.texmap).texMode0;
+      if (static_cast<u32>(tm0.wrap_s.Value()) > static_cast<u32>(WrapMode::Mirror) ||
+          static_cast<u32>(tm0.wrap_t.Value()) > static_cast<u32>(WrapMode::Mirror))
+      {
+        blocks_ok = false;
+      }
+    }
+    if (!stage.indirect_trivial || stage.color.compare || stage.alpha.compare ||
+        (reads_tex && !tex_sampled) ||
+        (stage.ras_chan != RasColorChan::Color0 && stage.ras_chan != RasColorChan::Color1 &&
+         stage.ras_chan != RasColorChan::Zero))
+    {
+      blocks_ok = false;
+    }
   }
+  m_blocks_ok = blocks_ok;
 }
