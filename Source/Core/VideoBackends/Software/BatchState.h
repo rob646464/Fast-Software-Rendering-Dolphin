@@ -36,6 +36,22 @@ struct BatchState
 
   float viewport_wd;
 
+  // The texture LOD calculation of each TEV stage that samples a texture (decoded from bp, see
+  // CalculateLOD in Rasterizer.cpp).
+  struct LodProgram
+  {
+    u8 stage;
+    u8 texcoord;
+    bool diagonal;
+    bool min_linear;
+    bool mag_linear;
+    s32 bias;
+    s32 min_lod;
+    s32 max_lod;
+  };
+  std::array<LodProgram, 16> lod_programs;
+  u32 num_lod_programs;
+
   // Texture levels for each texmap that the batch may sample, resolved when the batch is
   // submitted. nullptr for levels that can't be sampled.
   std::array<std::array<const TextureSampler::DecodedLevel*, TextureSampler::MAX_MIP_LEVELS>, 8>

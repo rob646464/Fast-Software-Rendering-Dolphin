@@ -8,9 +8,9 @@
 #include <atomic>
 #include <cstring>
 #include <mutex>
+#include <span>
 #include <unordered_map>
 #include <vector>
-#include <span>
 
 #include "Common/CommonTypes.h"
 #include "Common/Inline.h"
@@ -253,7 +253,6 @@ std::unordered_map<LevelKey, DecodedLevel, LevelKeyHasher> s_cache;
 size_t s_cache_bytes = 0;
 u64 s_batch_counter = 0;
 
-
 // The size of an image in the given format, rounded up to whole blocks. The per-texel decoder
 // never reads beyond this (see TextureDecoderReadBoundsTest).
 size_t GetSizeInWholeBlocks(int width, int height, TextureFormat format)
@@ -294,8 +293,7 @@ XXH128_hash_t HashImage(std::span<const u8> image, bool on_gpu_thread)
   if (!on_gpu_thread || image.size() < 8 * CHUNK_SIZE || !Rasterizer::HasChunkHelpers())
     return XXH3_128bits(image.data(), image.size());
 
-  const size_t chunk_size =
-      std::max(CHUNK_SIZE, (image.size() + MAX_CHUNKS - 1) / MAX_CHUNKS);
+  const size_t chunk_size = std::max(CHUNK_SIZE, (image.size() + MAX_CHUNKS - 1) / MAX_CHUNKS);
   const u32 num_chunks = static_cast<u32>((image.size() + chunk_size - 1) / chunk_size);
   std::array<XXH128_hash_t, MAX_CHUNKS> chunk_hashes;
   const auto hash_chunk = [&](u32 chunk) {
@@ -314,7 +312,6 @@ XXH128_hash_t HashImage(std::span<const u8> image, bool on_gpu_thread)
   }
   return XXH3_128bits(chunk_hashes.data(), num_chunks * sizeof(XXH128_hash_t));
 }
-
 
 // on_gpu_thread: whether this is the GPU thread, which may decode on the vertex helper threads.
 const DecodedLevel* LookupLevel(const BPMemory& bp, u8 texmap, s32 mip, bool on_gpu_thread)
@@ -421,8 +418,7 @@ const DecodedLevel* LookupLevel(const BPMemory& bp, u8 texmap, s32 mip, bool on_
 
 inline const DecodedLevel& GetLevel(const BatchState& state, u8 texmap, s32 mip)
 {
-  const DecodedLevel* level =
-      mip < MAX_MIP_LEVELS ? state.tex_levels[texmap][mip] : nullptr;
+  const DecodedLevel* level = mip < MAX_MIP_LEVELS ? state.tex_levels[texmap][mip] : nullptr;
   if (!level) [[unlikely]]
   {
     // ResolveTextures should have covered every level that can be sampled.
@@ -519,8 +515,7 @@ void ClearCache()
   s_cache_bytes = 0;
 }
 
-void SampleMip(const BatchState& state, s32 s, s32 t, s32 mip, bool linear, u8 texmap,
-               u8* sample)
+void SampleMip(const BatchState& state, s32 s, s32 t, s32 mip, bool linear, u8 texmap, u8* sample)
 {
   const auto& texUnit = state.bp.tex.GetUnit(texmap);
   const TexMode0& tm0 = texUnit.texMode0;
@@ -563,22 +558,22 @@ void SampleMip(const BatchState& state, s32 s, s32 t, s32 mip, bool linear, u8 t
     const u32* row0 = &level.texels[size_t(imageT) * size_t(level.width)];
     const u32* row1 = &level.texels[size_t(imageTPlus1) * size_t(level.width)];
     const __m128i zero = _mm_setzero_si128();
-    const __m128i top = _mm_unpacklo_epi8(
-        _mm_unpacklo_epi8(_mm_cvtsi32_si128(static_cast<int>(row0[imageS])),
-                          _mm_cvtsi32_si128(static_cast<int>(row0[imageSPlus1]))),
-        zero);
-    const __m128i bottom = _mm_unpacklo_epi8(
-        _mm_unpacklo_epi8(_mm_cvtsi32_si128(static_cast<int>(row1[imageS])),
-                          _mm_cvtsi32_si128(static_cast<int>(row1[imageSPlus1]))),
-        zero);
+    const __m128i top =
+        _mm_unpacklo_epi8(_mm_unpacklo_epi8(_mm_cvtsi32_si128(static_cast<int>(row0[imageS])),
+                                            _mm_cvtsi32_si128(static_cast<int>(row0[imageSPlus1]))),
+                          zero);
+    const __m128i bottom =
+        _mm_unpacklo_epi8(_mm_unpacklo_epi8(_mm_cvtsi32_si128(static_cast<int>(row1[imageS])),
+                                            _mm_cvtsi32_si128(static_cast<int>(row1[imageSPlus1]))),
+                          zero);
     const int w00 = (128 - fractS) * (128 - fractT);
     const int w10 = fractS * (128 - fractT);
     const int w01 = (128 - fractS) * fractT;
     const int w11 = fractS * fractT;
     const __m128i weights_top = _mm_set1_epi32(w00 | (w10 << 16));
     const __m128i weights_bottom = _mm_set1_epi32(w01 | (w11 << 16));
-    __m128i sum = _mm_add_epi32(_mm_madd_epi16(top, weights_top),
-                                _mm_madd_epi16(bottom, weights_bottom));
+    __m128i sum =
+        _mm_add_epi32(_mm_madd_epi16(top, weights_top), _mm_madd_epi16(bottom, weights_bottom));
     sum = _mm_srli_epi32(sum, 14);
     sum = _mm_packs_epi32(sum, sum);
     sum = _mm_packus_epi16(sum, sum);
@@ -679,7 +674,7 @@ __m128i SampleMip4(const BatchState& state, __m128i s, __m128i t, s32 mip, bool 
   {
     const __m128i image_s = WrapCoord4(_mm_srai_epi32(s, 7), tm0.wrap_s, image_width);
     const __m128i image_t = WrapCoord4(_mm_srai_epi32(t, 7), tm0.wrap_t, image_height);
-    return Fetch4(level, _mm_add_epi32(_mm_mullo_epi32(image_t, width), image_s));
+    return Fetch4(level, _mm_add_epi32(_mm_madd_epi16(image_t, width), image_s));
   }
 
   const __m128i offset = _mm_set1_epi32(64);
@@ -696,33 +691,48 @@ __m128i SampleMip4(const BatchState& state, __m128i s, __m128i t, s32 mip, bool 
   const __m128i image_s1 = WrapCoord4(_mm_add_epi32(s0, one), tm0.wrap_s, image_width);
   const __m128i image_t1 = WrapCoord4(_mm_add_epi32(t0, one), tm0.wrap_t, image_height);
 
-  const __m128i row0 = _mm_mullo_epi32(image_t, width);
-  const __m128i row1 = _mm_mullo_epi32(image_t1, width);
+  // (Sizes and coordinates are at most 1024, so madd gives the 32-bit products.)
+  const __m128i row0 = _mm_madd_epi16(image_t, width);
+  const __m128i row1 = _mm_madd_epi16(image_t1, width);
   const __m128i t00 = Fetch4(level, _mm_add_epi32(row0, image_s));
   const __m128i t10 = Fetch4(level, _mm_add_epi32(row0, image_s1));
   const __m128i t01 = Fetch4(level, _mm_add_epi32(row1, image_s));
   const __m128i t11 = Fetch4(level, _mm_add_epi32(row1, image_s1));
 
-  // The weights (at most 128 * 128) as pairs of 16-bit values, for _mm_madd_epi16.
+  // The weights (at most 128 * 128, so 16-bit products are exact) as pairs of 16-bit values, for
+  // _mm_madd_epi16.
   const __m128i n128 = _mm_set1_epi32(128);
   const __m128i inv_s = _mm_sub_epi32(n128, fract_s);
   const __m128i inv_t = _mm_sub_epi32(n128, fract_t);
-  const __m128i w00 = _mm_mullo_epi32(inv_s, inv_t);
-  const __m128i w10 = _mm_mullo_epi32(fract_s, inv_t);
-  const __m128i w01 = _mm_mullo_epi32(inv_s, fract_t);
-  const __m128i w11 = _mm_mullo_epi32(fract_s, fract_t);
+  const __m128i w00 = _mm_mullo_epi16(inv_s, inv_t);
+  const __m128i w10 = _mm_mullo_epi16(fract_s, inv_t);
+  const __m128i w01 = _mm_mullo_epi16(inv_s, fract_t);
+  const __m128i w11 = _mm_mullo_epi16(fract_s, fract_t);
   const __m128i w_top = _mm_or_si128(w00, _mm_slli_epi32(w10, 16));
   const __m128i w_bottom = _mm_or_si128(w01, _mm_slli_epi32(w11, 16));
 
-  __m128i result = _mm_setzero_si128();
-  for (int i = 0; i < 4; i++)
-  {
-    const __m128i top = _mm_or_si128(Channel4(t00, i), _mm_slli_epi32(Channel4(t10, i), 16));
-    const __m128i bottom = _mm_or_si128(Channel4(t01, i), _mm_slli_epi32(Channel4(t11, i), 16));
-    const __m128i sum = _mm_add_epi32(_mm_madd_epi16(top, w_top), _mm_madd_epi16(bottom, w_bottom));
-    result = _mm_or_si128(result, _mm_slli_epi32(_mm_srli_epi32(sum, 14), 8 * i));
-  }
-  return result;
+  // For each pixel, the 4 channels of its texels as (left, right) 16-bit pairs.
+  const __m128i top_01 = _mm_unpacklo_epi8(t00, t10);
+  const __m128i top_23 = _mm_unpackhi_epi8(t00, t10);
+  const __m128i bottom_01 = _mm_unpacklo_epi8(t01, t11);
+  const __m128i bottom_23 = _mm_unpackhi_epi8(t01, t11);
+  const __m128i zero = _mm_setzero_si128();
+  const auto filter = [&](__m128i top, __m128i bottom, __m128i weights_top,
+                          __m128i weights_bottom) {
+    const __m128i sum =
+        _mm_add_epi32(_mm_madd_epi16(top, weights_top), _mm_madd_epi16(bottom, weights_bottom));
+    return _mm_srli_epi32(sum, 14);
+  };
+  const __m128i p0 = filter(_mm_unpacklo_epi8(top_01, zero), _mm_unpacklo_epi8(bottom_01, zero),
+                            _mm_shuffle_epi32(w_top, 0x00), _mm_shuffle_epi32(w_bottom, 0x00));
+  const __m128i p1 = filter(_mm_unpackhi_epi8(top_01, zero), _mm_unpackhi_epi8(bottom_01, zero),
+                            _mm_shuffle_epi32(w_top, 0x55), _mm_shuffle_epi32(w_bottom, 0x55));
+  const __m128i p2 = filter(_mm_unpacklo_epi8(top_23, zero), _mm_unpacklo_epi8(bottom_23, zero),
+                            _mm_shuffle_epi32(w_top, 0xaa), _mm_shuffle_epi32(w_bottom, 0xaa));
+  const __m128i p3 = filter(_mm_unpackhi_epi8(top_23, zero), _mm_unpackhi_epi8(bottom_23, zero),
+                            _mm_shuffle_epi32(w_top, 0xff), _mm_shuffle_epi32(w_bottom, 0xff));
+  // Each channel is at most 255.
+  return _mm_packus_epi16(_mm_packs_epi32(p0, p1), _mm_packs_epi32(p2, p3));
 }
 }  // namespace
 

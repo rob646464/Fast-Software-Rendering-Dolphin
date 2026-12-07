@@ -397,9 +397,8 @@ float Tev::CalculateFogAdjust(s32 x) const
   // - scaling of the "k" coefficient isn't clear either.
 
   // First, calculate the offset from the viewport center (normalized to 0..1)
-  const float offset =
-      (x - (static_cast<s32>(bp.fogRange.Base.Center.Value()) - 342)) /
-      static_cast<float>(state.viewport_wd);
+  const float offset = (x - (static_cast<s32>(bp.fogRange.Base.Center.Value()) - 342)) /
+                       static_cast<float>(state.viewport_wd);
 
   // Based on that, choose the index such that points which are far away from the z-axis use the
   // 10th "k" value and such that central points use the first value.
@@ -561,7 +560,8 @@ void Tev::Draw()
 
         c = _mm_add_epi32(c, _mm_srli_epi32(c, 7));
         // a * ((256 - c) << lshift) + b * (c << lshift): every value fits in 16 bits
-        __m128i weights = _mm_or_si128(_mm_sub_epi32(_mm_set1_epi32(256), c), _mm_slli_epi32(c, 16));
+        __m128i weights =
+            _mm_or_si128(_mm_sub_epi32(_mm_set1_epi32(256), c), _mm_slli_epi32(c, 16));
         weights = _mm_mullo_epi16(weights, load(lanes.lmul));
         __m128i temp = _mm_madd_epi16(ab, weights);
         temp = _mm_add_epi32(temp, load(lanes.round));
@@ -611,12 +611,12 @@ void Tev::Draw()
                            *stage.alpha_in[3]};
 
       const CombinerProgram& cp = stage.color;
-      const s16 b = CombineChannel(in_b[0], in_b[1], in_b[2], in_b[3], cp.sub, cp.lshift,
-                                          cp.rshift, cp.bias, cp.round);
-      const s16 g = CombineChannel(in_g[0], in_g[1], in_g[2], in_g[3], cp.sub, cp.lshift,
-                                          cp.rshift, cp.bias, cp.round);
-      const s16 r = CombineChannel(in_r[0], in_r[1], in_r[2], in_r[3], cp.sub, cp.lshift,
-                                          cp.rshift, cp.bias, cp.round);
+      const s16 b = CombineChannel(in_b[0], in_b[1], in_b[2], in_b[3], cp.sub, cp.lshift, cp.rshift,
+                                   cp.bias, cp.round);
+      const s16 g = CombineChannel(in_g[0], in_g[1], in_g[2], in_g[3], cp.sub, cp.lshift, cp.rshift,
+                                   cp.bias, cp.round);
+      const s16 r = CombineChannel(in_r[0], in_r[1], in_r[2], in_r[3], cp.sub, cp.lshift, cp.rshift,
+                                   cp.bias, cp.round);
       TevColor& cdest = Reg[cp.dest];
       if (cp.clamp)
       {
@@ -632,8 +632,8 @@ void Tev::Draw()
       }
 
       const CombinerProgram& ap = stage.alpha;
-      const s16 a = CombineChannel(in_a[0], in_a[1], in_a[2], in_a[3], ap.sub, ap.lshift,
-                                         ap.rshift, ap.bias, ap.round);
+      const s16 a = CombineChannel(in_a[0], in_a[1], in_a[2], in_a[3], ap.sub, ap.lshift, ap.rshift,
+                                   ap.bias, ap.round);
       Reg[ap.dest].a = ap.clamp ? Clamp255(a) : Clamp1024(a);
       continue;
 #endif
@@ -892,13 +892,8 @@ void Tev::DrawBlock(const BlockPixels& px)
 
   // The register file (see BlockFile), one pixel per 32-bit lane.
   __m128i* const file = m_block_file;
-  for (int i = 0; i < 4; i++)
-  {
-    file[BLOCK_REG + 4 * i + 0] = _mm_set1_epi32(m_initial_regs[i].a);
-    file[BLOCK_REG + 4 * i + 1] = _mm_set1_epi32(m_initial_regs[i].b);
-    file[BLOCK_REG + 4 * i + 2] = _mm_set1_epi32(m_initial_regs[i].g);
-    file[BLOCK_REG + 4 * i + 3] = _mm_set1_epi32(m_initial_regs[i].r);
-  }
+  for (int i = 0; i < 16; i++)
+    file[BLOCK_REG + i] = m_block_initial[i];
 
   // Byte i of each lane.
   const auto channel = [&byte_mask](__m128i texels, u32 i) {
@@ -906,35 +901,37 @@ void Tev::DrawBlock(const BlockPixels& px)
                          byte_mask);
   };
 
-  // CombineChannel and the clamp, for 4 pixels: the same integer operations.
+  const auto lanes = [](const std::array<s32, 4>& values) {
+    return _mm_load_si128(reinterpret_cast<const __m128i*>(values.data()));
+  };
+  // CombineChannel and the clamp, for 4 pixels: the same integer operations. (The s16 truncation
+  // before the clamp never changes the value here: d is at most 11 bits, so the result has at most
+  // 14 bits.)
   const auto combine = [&](__m128i a_in, __m128i b_in, __m128i c_in, __m128i d_in,
-                           const CombinerProgram& p) {
+                           const StageProgram::BlockCombiner& p) {
     const __m128i a = _mm_and_si128(a_in, byte_mask);
     const __m128i b = _mm_and_si128(b_in, byte_mask);
     const __m128i c8 = _mm_and_si128(c_in, byte_mask);
-    const __m128i d = _mm_srai_epi32(_mm_slli_epi32(d_in, 21), 21);
+    __m128i d = _mm_srai_epi32(_mm_slli_epi32(d_in, 21), 21);
     const __m128i c = _mm_add_epi32(c8, _mm_srli_epi32(c8, 7));
-    const __m128i lshift = _mm_cvtsi32_si128(p.lshift);
 
     // a * (256 - c) + b * c, with every factor in 16 bits
     const __m128i ab = _mm_or_si128(a, _mm_slli_epi32(b, 16));
     const __m128i weights =
         _mm_or_si128(_mm_sub_epi32(_mm_set1_epi32(256), c), _mm_slli_epi32(c, 16));
     __m128i temp = _mm_madd_epi16(ab, weights);
-    temp = _mm_sll_epi32(temp, lshift);
-    temp = _mm_add_epi32(temp, _mm_set1_epi32(p.round));
-    temp = _mm_srai_epi32(temp, 8);
-    if (p.sub)
-      temp = _mm_sub_epi32(zero, temp);
-
-    __m128i result =
-        _mm_add_epi32(_mm_sll_epi32(_mm_add_epi32(d, _mm_set1_epi32(p.bias)), lshift), temp);
-    result = _mm_sra_epi32(result, _mm_cvtsi32_si128(p.rshift));
-    // truncate to s16, then clamp
-    result = _mm_srai_epi32(_mm_slli_epi32(result, 16), 16);
-    if (p.clamp)
-      return _mm_min_epi32(_mm_max_epi32(result, zero), _mm_set1_epi32(255));
-    return _mm_min_epi32(_mm_max_epi32(result, _mm_set1_epi32(-1024)), _mm_set1_epi32(1023));
+    d = _mm_add_epi32(d, lanes(p.bias));
+    if (p.lshift != 0)
+    {
+      const __m128i lshift = _mm_cvtsi32_si128(p.lshift);
+      temp = _mm_sll_epi32(temp, lshift);
+      d = _mm_sll_epi32(d, lshift);
+    }
+    temp = _mm_srai_epi32(_mm_add_epi32(temp, lanes(p.round)), 8);
+    __m128i result = p.sub ? _mm_sub_epi32(d, temp) : _mm_add_epi32(d, temp);
+    if (p.rshift)
+      result = _mm_srai_epi32(result, 1);
+    return _mm_min_epi32(_mm_max_epi32(result, lanes(p.lo)), lanes(p.hi));
   };
 
   const unsigned int num_tev_stages = bp.genMode.numtevstages;
@@ -978,15 +975,19 @@ void Tev::DrawBlock(const BlockPixels& px)
     }
 
     for (u32 i = 0; i < stage.num_block_consts; i++)
-      file[BLOCK_CONST + i] = _mm_set1_epi32(stage.block_consts[i]);
+      file[BLOCK_CONST + i] = lanes(stage.block_const_lanes[i]);
 
     // Read every input before writing any register (inputs may alias the destinations).
     const auto& ci = stage.block_color_in;
     const auto& ai = stage.block_alpha_in;
-    const __m128i alpha = combine(file[ai[0]], file[ai[1]], file[ai[2]], file[ai[3]], stage.alpha);
-    const __m128i blue = combine(file[ci[0]], file[ci[3]], file[ci[6]], file[ci[9]], stage.color);
-    const __m128i green = combine(file[ci[1]], file[ci[4]], file[ci[7]], file[ci[10]], stage.color);
-    const __m128i red = combine(file[ci[2]], file[ci[5]], file[ci[8]], file[ci[11]], stage.color);
+    const __m128i alpha =
+        combine(file[ai[0]], file[ai[1]], file[ai[2]], file[ai[3]], stage.block_alpha);
+    const __m128i blue =
+        combine(file[ci[0]], file[ci[3]], file[ci[6]], file[ci[9]], stage.block_color);
+    const __m128i green =
+        combine(file[ci[1]], file[ci[4]], file[ci[7]], file[ci[10]], stage.block_color);
+    const __m128i red =
+        combine(file[ci[2]], file[ci[5]], file[ci[8]], file[ci[11]], stage.block_color);
     const u32 cdest = BLOCK_REG + 4 * static_cast<u32>(stage.color.dest);
     file[cdest + 1] = blue;
     file[cdest + 2] = green;
@@ -1046,15 +1047,28 @@ void Tev::DrawBlock(const BlockPixels& px)
           fog_int[i] = ScalarFogInt(bp, position);
         }
       }
-      // (output * (256 - fog) + fog * fog color) >> 8, all of it in 32 bits
+      // (output * (256 - fog) + fog * fog color) >> 8, all of it in 32 bits (every factor fits in
+      // 16 bits: fog is 0 to 256)
       const __m128i fog = _mm_load_si128(reinterpret_cast<const __m128i*>(fog_int));
-      const __m128i inv_fog = _mm_sub_epi32(_mm_set1_epi32(256), fog);
+      const __m128i weights =
+          _mm_or_si128(_mm_sub_epi32(_mm_set1_epi32(256), fog), _mm_slli_epi32(fog, 16));
+      // (ScalarFogInt gives values outside that range only for NaN: then do it in 32 bits.)
+      const bool fog_in_range =
+          _mm_movemask_epi8(
+              _mm_cmpgt_epi32(_mm_min_epu32(fog, _mm_set1_epi32(257)), _mm_set1_epi32(256))) == 0;
       const auto lerp = [&](__m128i value, u32 fog_color) {
-        return _mm_and_si128(
-            _mm_srli_epi32(_mm_add_epi32(_mm_mullo_epi32(value, inv_fog),
-                                         _mm_mullo_epi32(fog, _mm_set1_epi32(fog_color))),
-                           8),
-            byte_mask);
+        __m128i sum;
+        if (fog_in_range) [[likely]]
+        {
+          sum = _mm_madd_epi16(
+              _mm_or_si128(value, _mm_set1_epi32(static_cast<s32>(fog_color << 16))), weights);
+        }
+        else
+        {
+          sum = _mm_add_epi32(_mm_mullo_epi32(value, _mm_sub_epi32(_mm_set1_epi32(256), fog)),
+                              _mm_mullo_epi32(fog, _mm_set1_epi32(static_cast<s32>(fog_color))));
+        }
+        return _mm_and_si128(_mm_srli_epi32(sum, 8), byte_mask);
       };
       r = lerp(r, bp.fog.color.r);
       g = lerp(g, bp.fog.color.g);
@@ -1240,6 +1254,12 @@ void Tev::SetBatchState(const BatchState& state)
     m_initial_regs[i].g = state.colors[i][1];
     m_initial_regs[i].b = state.colors[i][2];
     m_initial_regs[i].a = state.colors[i][3];
+#if defined(_M_X86_64)
+    m_block_initial[4 * i + 0] = _mm_set1_epi32(m_initial_regs[i].a);
+    m_block_initial[4 * i + 1] = _mm_set1_epi32(m_initial_regs[i].b);
+    m_block_initial[4 * i + 2] = _mm_set1_epi32(m_initial_regs[i].g);
+    m_block_initial[4 * i + 3] = _mm_set1_epi32(m_initial_regs[i].r);
+#endif
   }
   const u32 alpha_test_key = state.bp.alpha_test.hex & 0x00ffffff;
   if (alpha_test_key != m_alpha_test_key)
@@ -1256,8 +1276,7 @@ void Tev::SetBatchState(const BatchState& state)
   std::memcpy(&fog_inputs.range, &state.bp.fogRange, sizeof(fog_inputs.range));
   fog_inputs.viewport_wd = state.viewport_wd;
   fog_inputs.float_control = state.float_control;
-  if (m_fog_epoch == 0 ||
-      std::memcmp(&fog_inputs, &m_fog_adjust_inputs, sizeof(fog_inputs)) != 0)
+  if (m_fog_epoch == 0 || std::memcmp(&fog_inputs, &m_fog_adjust_inputs, sizeof(fog_inputs)) != 0)
   {
     std::memcpy(&m_fog_adjust_inputs, &fog_inputs, sizeof(fog_inputs));
     if (++m_fog_epoch == 0)
@@ -1323,8 +1342,8 @@ void Tev::BuildStagePrograms()
 
     stage.color_in = {&m_ColorInputLUT[cc.a], &m_ColorInputLUT[cc.b], &m_ColorInputLUT[cc.c],
                       &m_ColorInputLUT[cc.d]};
-    stage.alpha_in = {&m_AlphaInputLUT[ac.a].a, &m_AlphaInputLUT[ac.b].a,
-                      &m_AlphaInputLUT[ac.c].a, &m_AlphaInputLUT[ac.d].a};
+    stage.alpha_in = {&m_AlphaInputLUT[ac.a].a, &m_AlphaInputLUT[ac.b].a, &m_AlphaInputLUT[ac.c].a,
+                      &m_AlphaInputLUT[ac.d].a};
     stage.konst = TevColor(*stage.konst_alpha, stage.konst_color->b, stage.konst_color->g,
                            stage.konst_color->r);
 
@@ -1456,6 +1475,22 @@ void Tev::BuildStagePrograms()
         entry = block_const(V0);
       stage.block_alpha_in[i] = entry;
       reads_tex |= arg == TevAlphaArg::TexAlpha;
+    }
+    for (u32 i = 0; i < stage.num_block_consts; i++)
+      stage.block_const_lanes[i].fill(stage.block_consts[i]);
+    const auto block_combiner = [](const CombinerProgram& p, StageProgram::BlockCombiner* out) {
+      out->round.fill(p.round);
+      out->bias.fill(p.bias);
+      out->lo.fill(p.clamp ? 0 : -1024);
+      out->hi.fill(p.clamp ? 255 : 1023);
+      out->lshift = p.lshift;
+      out->rshift = p.rshift != 0;
+      out->sub = p.sub;
+    };
+    if (!stage.color.compare && !stage.alpha.compare)
+    {
+      block_combiner(stage.color, &stage.block_color);
+      block_combiner(stage.alpha, &stage.block_alpha);
     }
 
     if (stage.tex_enable)

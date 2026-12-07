@@ -339,16 +339,16 @@ static void BlendColor(const BPMemory& bp, u8* srcClr, u8* dstClr)
     std::memcpy(&src, srcClr, sizeof(src));
     std::memcpy(&dst, dstClr, sizeof(dst));
     // 16-bit factors (byte + its top bit, 0 to 256)
-    __m128i factors = _mm_unpacklo_epi8(
-        _mm_unpacklo_epi8(_mm_cvtsi32_si128(static_cast<int>(srcFactor)),
-                          _mm_cvtsi32_si128(static_cast<int>(dstFactor))),
-        zero);
+    __m128i factors =
+        _mm_unpacklo_epi8(_mm_unpacklo_epi8(_mm_cvtsi32_si128(static_cast<int>(srcFactor)),
+                                            _mm_cvtsi32_si128(static_cast<int>(dstFactor))),
+                          zero);
     factors = _mm_add_epi16(factors, _mm_srli_epi16(factors, 7));
     // source and destination channels, interleaved as 16-bit values
-    const __m128i colors = _mm_unpacklo_epi8(
-        _mm_unpacklo_epi8(_mm_cvtsi32_si128(static_cast<int>(src)),
-                          _mm_cvtsi32_si128(static_cast<int>(dst))),
-        zero);
+    const __m128i colors =
+        _mm_unpacklo_epi8(_mm_unpacklo_epi8(_mm_cvtsi32_si128(static_cast<int>(src)),
+                                            _mm_cvtsi32_si128(static_cast<int>(dst))),
+                          zero);
     __m128i result = _mm_srli_epi32(_mm_madd_epi16(colors, factors), 8);
     result = _mm_packs_epi32(result, result);
     result = _mm_packus_epi16(result, result);
@@ -633,6 +633,90 @@ static DOLPHIN_FORCE_INLINE yuv444 ConvertColorToYUV(u32 color)
   return {y_round, u_round, v_round};
 }
 
+#if defined(_M_X86_64)
+// GetColor, VerticalFilter, GammaCorrection and ConvertColorToYUV for the pixels x to x + 3 of row
+// y, with the same integer operations (SSE2). Only for the formats that GetColor converts without
+// an error (rgba6: RGBA6_Z24, otherwise RGB8_Z24, Z24 or RGB565_Z16).
+static DOLPHIN_FORCE_INLINE void EncodeYUV4(yuv444* out, int x, u16 y_prev, u16 y, u16 y_next,
+                                            bool rgba6, const std::array<int, 3>& weights,
+                                            const GammaTable& gamma_table, bool gamma_identity)
+{
+  const __m128i zero = _mm_setzero_si128();
+  const __m128i byte_mask = _mm_set1_epi32(0xff);
+  // Colors as bytes a, b, g, r (the alpha byte isn't used below).
+  const auto load = [&](u16 row) {
+    const __m128i src =
+        _mm_loadu_si128(reinterpret_cast<const __m128i*>(&efb[GetColorOffset(0, row) + x]));
+    if (!rgba6)
+      return _mm_slli_epi32(src, 8);
+    const __m128i six = _mm_set1_epi32(0x3f);
+    const auto channel = [&](int shift) {
+      const __m128i v = _mm_and_si128(_mm_srli_epi32(src, shift), six);
+      return _mm_or_si128(_mm_slli_epi32(v, 2), _mm_srli_epi32(v, 4));  // Convert6To8
+    };
+    return _mm_or_si128(
+        _mm_or_si128(_mm_slli_epi32(channel(6), 8), _mm_slli_epi32(channel(12), 16)),
+        _mm_slli_epi32(channel(18), 24));
+  };
+  const __m128i prev = load(y_prev);
+  const __m128i cur = load(y);
+  const __m128i next = load(y_next);
+
+  // Vertical filter: (prev * w0 + cur * w1 + next * w2) >> 6 per channel, clamped to 255 (by the
+  // saturating packs: the sums aren't negative).
+  const __m128i w01 = _mm_set1_epi32((weights[0] & 0xffff) | (weights[1] << 16));
+  const __m128i w2 = _mm_set1_epi32(weights[2] & 0xffff);
+  const auto filter = [&](__m128i p, __m128i c, __m128i n) {
+    // p, c, n: 16-bit channels of two pixels
+    const __m128i lo = _mm_add_epi32(_mm_madd_epi16(_mm_unpacklo_epi16(p, c), w01),
+                                     _mm_madd_epi16(_mm_unpacklo_epi16(n, zero), w2));
+    const __m128i hi = _mm_add_epi32(_mm_madd_epi16(_mm_unpackhi_epi16(p, c), w01),
+                                     _mm_madd_epi16(_mm_unpackhi_epi16(n, zero), w2));
+    return _mm_packs_epi32(_mm_srai_epi32(lo, 6), _mm_srai_epi32(hi, 6));
+  };
+  const __m128i filtered_01 = filter(_mm_unpacklo_epi8(prev, zero), _mm_unpacklo_epi8(cur, zero),
+                                     _mm_unpacklo_epi8(next, zero));
+  const __m128i filtered_23 = filter(_mm_unpackhi_epi8(prev, zero), _mm_unpackhi_epi8(cur, zero),
+                                     _mm_unpackhi_epi8(next, zero));
+  __m128i filtered = _mm_packus_epi16(filtered_01, filtered_23);
+
+  if (!gamma_identity)
+  {
+    alignas(16) u8 bytes[16];
+    _mm_store_si128(reinterpret_cast<__m128i*>(bytes), filtered);
+    for (int i = 0; i < 16; i++)
+      bytes[i] = gamma_table[bytes[i]];
+    filtered = _mm_load_si128(reinterpret_cast<const __m128i*>(bytes));
+  }
+
+  // ConvertColorToYUV: r | g << 16 and b, as 16-bit factors for madd.
+  const __m128i rg = _mm_or_si128(_mm_srli_epi32(filtered, 24),
+                                  _mm_and_si128(filtered, _mm_set1_epi32(0x00ff0000)));
+  const __m128i b = _mm_and_si128(_mm_srli_epi32(filtered, 8), byte_mask);
+  const auto weigh = [&](s16 wr, s16 wg, s16 wb) {
+    return _mm_add_epi32(
+        _mm_madd_epi16(rg, _mm_set1_epi32(static_cast<u16>(wr) | (static_cast<u16>(wg) << 16))),
+        _mm_madd_epi16(b, _mm_set1_epi32(static_cast<u16>(wb))));
+  };
+  const __m128i one = _mm_set1_epi32(1);
+  // y is never negative, so the arithmetic shifts give the same result as for its u16.
+  const auto round = [&](__m128i v) {
+    return _mm_add_epi32(_mm_srai_epi32(v, 8), _mm_and_si128(_mm_srai_epi32(v, 7), one));
+  };
+  const __m128i yy = round(weigh(66, 129, 25));
+  const __m128i uu = round(weigh(-38, -74, 112));
+  const __m128i vv = round(weigh(112, -94, -18));
+  // Low bytes of each lane: y in byte 0, u in byte 1, v in byte 2.
+  const __m128i yuv = _mm_or_si128(
+      _mm_or_si128(_mm_and_si128(yy, byte_mask), _mm_slli_epi32(_mm_and_si128(uu, byte_mask), 8)),
+      _mm_slli_epi32(vv, 16));
+  alignas(16) u32 packed[4];
+  _mm_store_si128(reinterpret_cast<__m128i*>(packed), yuv);
+  for (int i = 0; i < 4; i++)
+    std::memcpy(&out[i], &packed[i], sizeof(yuv444));
+}
+#endif
+
 static u32 GetDepth(u16 x, u16 y)
 {
   const BPMemory& bp = bpmem;
@@ -677,6 +761,17 @@ void EncodeXFB(u8* xfb_in_ram, u32 memory_stride, const MathUtil::Rectangle<int>
   static std::vector<yuv422_packed> source;
   source.resize(EFB_WIDTH * EFB_HEIGHT);
 
+#if defined(_M_X86_64)
+  // EncodeYUV4 handles the pixel formats that GetColor converts without an error.
+  const PixelFormat format = bp.zcontrol.pixel_format;
+  const bool rgba6 = format == PixelFormat::RGBA6_Z24;
+  const bool simd_format = rgba6 || format == PixelFormat::RGB8_Z24 || format == PixelFormat::Z24 ||
+                           format == PixelFormat::RGB565_Z16;
+  bool gamma_identity = true;
+  for (int value = 0; value < 256; value++)
+    gamma_identity &= gamma_table[value] == value;
+#endif
+
   // Rows are independent of each other, so they're split between the rasterizer threads.
   const auto encode_rows = [&](int index, int count) {
     // Scanline buffer, leave room for borders
@@ -699,18 +794,29 @@ void EncodeXFB(u8* xfb_in_ram, u32 memory_stride, const MathUtil::Rectangle<int>
           std::min<int>((clamp_bottom ? source_rect.bottom : EFB_HEIGHT) - 1, y + 1));
 
       // Get a scanline of YUV pixels in 4:4:4 format
-      for (int i = 1, x = left; x < right; i++, x++)
       {
-        // Get RGB colors
-        std::array<u32, 3> colors = {{GetColor(x, y_prev), GetColor(x, y), GetColor(x, y_next)}};
+        int i = 1, x = left;
+#if defined(_M_X86_64)
+        if (simd_format)
+        {
+          for (; x + 4 <= right; i += 4, x += 4)
+            EncodeYUV4(&scanline[i], x, y_prev, y, y_next, rgba6, filter_weights, gamma_table,
+                       gamma_identity);
+        }
+#endif
+        for (; x < right; i++, x++)
+        {
+          // Get RGB colors
+          std::array<u32, 3> colors = {{GetColor(x, y_prev), GetColor(x, y), GetColor(x, y_next)}};
 
-        // Vertical Filter (Multisampling resolve, deflicker, brightness)
-        u32 filtered = VerticalFilter(colors, filter_weights);
+          // Vertical Filter (Multisampling resolve, deflicker, brightness)
+          u32 filtered = VerticalFilter(colors, filter_weights);
 
-        // Gamma correction happens here.
-        filtered = GammaCorrection(filtered, gamma_table);
+          // Gamma correction happens here.
+          filtered = GammaCorrection(filtered, gamma_table);
 
-        scanline[i] = ConvertColorToYUV(filtered);
+          scanline[i] = ConvertColorToYUV(filtered);
+        }
       }
 
       // Flipper clamps the border colors

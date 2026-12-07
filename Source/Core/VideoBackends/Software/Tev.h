@@ -199,7 +199,9 @@ class Tev
 
       // These are "invalid" values, not meant to be used. On hardware,
       // they all output zero.
-      TevKonstRef::Value(V0), TevKonstRef::Value(V0), TevKonstRef::Value(V0),
+      TevKonstRef::Value(V0),
+      TevKonstRef::Value(V0),
+      TevKonstRef::Value(V0),
       TevKonstRef::Value(V0),
 
       // These values are valid for RGB only; they're invalid for alpha
@@ -287,9 +289,9 @@ class Tev
       std::array<u16, 8> lmul_lo;  // 1 << lshift in the low 16-bit half
       std::array<s32, 4> round;
       std::array<s32, 4> bias;
-      std::array<s32, 4> sub;  // all ones in the lanes whose combiner subtracts
-      std::array<s32, 4> rshift;     // all ones in lanes that shift right by 1
-      std::array<s16, 8> lo;         // clamp range (first 4)
+      std::array<s32, 4> sub;     // all ones in the lanes whose combiner subtracts
+      std::array<s32, 4> rshift;  // all ones in lanes that shift right by 1
+      std::array<s16, 8> lo;      // clamp range (first 4)
       std::array<s16, 8> hi;
     } lanes;
     // The stage for DrawBlock, which keeps every register channel of the 4 pixels of a block in
@@ -299,6 +301,21 @@ class Tev
     std::array<u8, 4> block_alpha_in;
     std::array<s16, 16> block_consts;
     u8 num_block_consts;
+    // The combiner constants for DrawBlock, each in all 4 lanes.
+    struct alignas(16) BlockCombiner
+    {
+      std::array<s32, 4> round;
+      std::array<s32, 4> bias;
+      std::array<s32, 4> lo;  // clamp range
+      std::array<s32, 4> hi;
+      u8 lshift;
+      bool rshift;
+      bool sub;
+    };
+    BlockCombiner block_color;
+    BlockCombiner block_alpha;
+    // block_consts, each in all 4 lanes
+    alignas(16) std::array<std::array<s32, 4>, 16> block_const_lanes;
   };
   std::array<StageProgram, 16> m_stages{};
   // Whether DrawBlock can be used for the batch.
@@ -409,6 +426,8 @@ private:
   // batch sets all of the state it reads itself: the register file of the block, and the
   // pixels and lane of that pixel (m_block_pixels is null when nothing is pending).
   alignas(16) __m128i m_block_file[BLOCK_FILE_SIZE];
+  // The register file entries of the TEV registers at the start of each pixel (m_initial_regs).
+  alignas(16) __m128i m_block_initial[16];
   __m128i m_block_raw_tex;
   const BlockPixels* m_block_pixels = nullptr;
   int m_block_lane = 0;

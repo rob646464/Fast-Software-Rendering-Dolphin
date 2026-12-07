@@ -230,6 +230,9 @@ struct RasterContext
 #if defined(_M_X86_64)
   // The inputs of the last block drawn with Tev::DrawBlock (which keeps referring to them).
   Tev::BlockPixels block_pixels;
+  // The tex coords of the block last set up by BuildBlock, as DrawBlock4 converts them.
+  __m128i block_s[8];
+  __m128i block_t[8];
   // For DOLPHIN_SW_BLOCKS=2 (see CheckBlock).
   std::unique_ptr<Tev> check_ref;
   std::unique_ptr<Tev> check_block;
@@ -434,7 +437,7 @@ private:
   u64 m_write_local = 0;
   u64 m_last_notify = 0;
   u64 m_write_published = 0;  // last value stored to m_write
-  u64 m_known_done = 0;  // every lane has processed at least this many jobs
+  u64 m_known_done = 0;       // every lane has processed at least this many jobs
 
   alignas(64) std::atomic<u64> m_write{0};
   alignas(64) std::atomic<u32> m_sleepers{0};
@@ -645,8 +648,8 @@ static inline bool RowsTouchLane(const JobRows& rows, int band_index, int num_ba
   int distance = band_index - rows.first_owner;
   if (distance < 0)
     distance += num_bands;
-  const s32 next_row = distance == 0 ? rows.first_row : (rows.first_band + distance)
-                                                            << s_band_shift;
+  const s32 next_row =
+      distance == 0 ? rows.first_row : (rows.first_band + distance) << s_band_shift;
   return next_row < rows.end_row;
 }
 
@@ -1108,8 +1111,8 @@ static int GetPhysicalCoreCount()
       int cores = 0;
       for (DWORD offset = 0; offset < length;)
       {
-        const auto* const info =
-            reinterpret_cast<const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*>(buffer.data() + offset);
+        const auto* const info = reinterpret_cast<const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*>(
+            buffer.data() + offset);
         if (info->Size == 0)
           break;
         if (info->Relationship == RelationProcessorCore)
@@ -1151,7 +1154,8 @@ void Init()
 
   // The GPU thread sets up triangles, and the worker threads rasterize them. The GPU thread spends
   // much of its time waiting for the workers, so use one worker per physical core: a second worker
-  // on the same core mostly adds contention, as rasterization is bound by the core's execution units.
+  // on the same core mostly adds contention, as rasterization is bound by the core's execution
+  // units.
   int num_threads = Config::Get(Config::GFX_SW_RASTERIZER_THREADS);
   if (num_threads <= 0)
     num_threads = GetPhysicalCoreCount();
@@ -1336,6 +1340,35 @@ static CarryMode GetCarryMode(const BPMemory& bp)
   return start_state ? CarryMode::StartState : CarryMode::None;
 }
 
+// The parts of CalculateLOD that only depend on bp, for each TEV stage that samples a texture.
+static void PrepareLodPrograms(BatchState& state)
+{
+  const BPMemory& bp = state.bp;
+  state.num_lod_programs = 0;
+  for (unsigned int i = 0; i <= bp.genMode.numtevstages; i++)
+  {
+    const int stageOdd = i & 1;
+    const TwoTevStageOrders& order = bp.tevorders[i >> 1];
+    if (!order.getEnable(stageOdd))
+      continue;
+    const auto& texUnit = bp.tex.GetUnit(order.getTexMap(stageOdd));
+    const TexMode0& tm0 = texUnit.texMode0;
+    const TexMode1& tm1 = texUnit.texMode1;
+    BatchState::LodProgram& program = state.lod_programs[state.num_lod_programs++];
+    program.stage = static_cast<u8>(i);
+    program.texcoord = static_cast<u8>(order.getTexCoord(stageOdd));
+    program.diagonal = tm0.diag_lod == LODType::Diagonal;
+    // bias is s2.5
+    int bias = tm0.lod_bias;
+    bias >>= 1;
+    program.bias = bias;
+    program.min_linear = tm0.min_filter == FilterMode::Linear;
+    program.mag_linear = tm0.mag_filter == FilterMode::Linear;
+    program.min_lod = static_cast<s32>(tm1.min_lod);
+    program.max_lod = static_cast<s32>(tm1.max_lod);
+  }
+}
+
 void PrepareBatch(BatchState& state, bool* snapshot_carry)
 {
   // The texture cache can only be trimmed while no queued batch refers to it.
@@ -1351,6 +1384,7 @@ void PrepareBatch(BatchState& state, bool* snapshot_carry)
   state.colors = pixel_shader_manager.constants.colors;
   state.kcolors = pixel_shader_manager.constants.kcolors;
   state.viewport_wd = xfmem.viewport.wd;
+  PrepareLodPrograms(state);
   const CarryMode carry_mode = GetCarryMode(state.bp);
   state.reads_carried_state = carry_mode == CarryMode::Ordered;
   TextureSampler::ResolveTextures(state);
@@ -1586,14 +1620,14 @@ static void DrawPixel(RasterContext& ctx, Tev& tev, s32 x, s32 y, s32 xi, s32 yi
   }
   if constexpr (false)
 #endif
-  for (unsigned int i = 0; i < bp.genMode.numcolchans; i++)
-  {
-    for (int comp = 0; comp < 4; comp++)
+    for (unsigned int i = 0; i < bp.genMode.numcolchans; i++)
     {
-      const float color = job.ColorSlopes[i][comp].GetValueAt(dx, dy);
-      tev.Color[i][comp] = (u8)std::clamp<float>(color, 0.0f, 255.0f);
+      for (int comp = 0; comp < 4; comp++)
+      {
+        const float color = job.ColorSlopes[i][comp].GetValueAt(dx, dy);
+        tev.Color[i][comp] = (u8)std::clamp<float>(color, 0.0f, 255.0f);
+      }
     }
-  }
 
   // tex coords
   for (unsigned int i = 0; i < bp.genMode.numtexgens; i++)
@@ -1678,7 +1712,6 @@ static void DrawBlock4Impl(RasterContext& ctx, s32 x, s32 y, u32 cover)
 {
   const TriangleJob& job = *ctx.job;
   Tev& tev = ctx.tev;
-  const RasterBlock& rasterBlock = ctx.rasterBlock;
   const BPMemory& bp = job.state->bp;
 
   // z for the 4 pixels, as in Draw: std::clamp, then a conversion that turns NaN into INT_MIN.
@@ -1754,20 +1787,12 @@ static void DrawBlock4Impl(RasterContext& ctx, s32 x, s32 y, u32 cover)
   }
 
   // tex coords, as s17.7 values in 24 bits
+  // (converted by BuildBlock)
   const u32 num_texgens = bp.genMode.numtexgens;
-  const __m128 scale = _mm_set1_ps(128.0f);
   for (u32 i = 0; i < num_texgens; i++)
   {
-    const __m128 u =
-        _mm_setr_ps(rasterBlock.Pixel[0][0].Uv[i][0], rasterBlock.Pixel[1][0].Uv[i][0],
-                    rasterBlock.Pixel[0][1].Uv[i][0], rasterBlock.Pixel[1][1].Uv[i][0]);
-    const __m128 v =
-        _mm_setr_ps(rasterBlock.Pixel[0][0].Uv[i][1], rasterBlock.Pixel[1][0].Uv[i][1],
-                    rasterBlock.Pixel[0][1].Uv[i][1], rasterBlock.Pixel[1][1].Uv[i][1]);
-    const __m128i s = _mm_cvttps_epi32(_mm_mul_ps(u, scale));
-    const __m128i t = _mm_cvttps_epi32(_mm_mul_ps(v, scale));
-    px.s[i] = _mm_srai_epi32(_mm_slli_epi32(s, 8), 8);
-    px.t[i] = _mm_srai_epi32(_mm_slli_epi32(t, 8), 8);
+    px.s[i] = ctx.block_s[i];
+    px.t[i] = ctx.block_t[i];
   }
   if (num_texgens == 0)
   {
@@ -1981,10 +2006,14 @@ static void BuildBlock(RasterContext& ctx, s32 blockX, s32 blockY)
     {
       const __m128 q = _mm_mul_ps(value_at(job.TexSlopes[i][2]), inv_w);
       const __m128 nonzero = _mm_cmpneq_ps(q, _mm_setzero_ps());
-      const __m128 projection = _mm_or_ps(_mm_and_ps(nonzero, _mm_div_ps(inv_w, q)),
-                                          _mm_andnot_ps(nonzero, inv_w));
+      const __m128 projection =
+          _mm_or_ps(_mm_and_ps(nonzero, _mm_div_ps(inv_w, q)), _mm_andnot_ps(nonzero, inv_w));
       const __m128 u = _mm_mul_ps(value_at(job.TexSlopes[i][0]), projection);
       const __m128 v = _mm_mul_ps(value_at(job.TexSlopes[i][1]), projection);
+      // s17.7 values in 24 bits (see DrawBlock4Impl)
+      const __m128 scale = _mm_set1_ps(128.0f);
+      ctx.block_s[i] = _mm_srai_epi32(_mm_slli_epi32(_mm_cvttps_epi32(_mm_mul_ps(u, scale)), 8), 8);
+      ctx.block_t[i] = _mm_srai_epi32(_mm_slli_epi32(_mm_cvttps_epi32(_mm_mul_ps(v, scale)), 8), 8);
       // (u0 v0 u1 v1) and (u2 v2 u3 v3)
       const __m128 uv01 = _mm_unpacklo_ps(u, v);
       const __m128 uv23 = _mm_unpackhi_ps(u, v);
@@ -1996,57 +2025,71 @@ static void BuildBlock(RasterContext& ctx, s32 blockX, s32 blockY)
   }
   if constexpr (false)
 #endif
-  for (s32 yi = 0; yi < BLOCK_SIZE; yi++)
-  {
-    for (s32 xi = 0; xi < BLOCK_SIZE; xi++)
+    for (s32 yi = 0; yi < BLOCK_SIZE; yi++)
     {
-      RasterBlockPixel& pixel = rasterBlock.Pixel[xi][yi];
-
-      s32 x = xi + blockX;
-      s32 y = yi + blockY;
-
-      // (All slopes except ZSlope are created from the same context as WSlope)
-      const float dx = job.WSlope.GetDX(x);
-      const float dy = job.WSlope.GetDY(y);
-
-      float invW = 1.0f / job.WSlope.GetValueAt(dx, dy);
-      pixel.InvW = invW;
-
-      // tex coords
-      for (unsigned int i = 0; i < num_texgens; i++)
+      for (s32 xi = 0; xi < BLOCK_SIZE; xi++)
       {
-        float projection = invW;
-        float q = job.TexSlopes[i][2].GetValueAt(dx, dy) * invW;
-        if (q != 0.0f)
-          projection = invW / q;
+        RasterBlockPixel& pixel = rasterBlock.Pixel[xi][yi];
 
-        pixel.Uv[i][0] = job.TexSlopes[i][0].GetValueAt(dx, dy) * projection;
-        pixel.Uv[i][1] = job.TexSlopes[i][1].GetValueAt(dx, dy) * projection;
+        s32 x = xi + blockX;
+        s32 y = yi + blockY;
+
+        // (All slopes except ZSlope are created from the same context as WSlope)
+        const float dx = job.WSlope.GetDX(x);
+        const float dy = job.WSlope.GetDY(y);
+
+        float invW = 1.0f / job.WSlope.GetValueAt(dx, dy);
+        pixel.InvW = invW;
+
+        // tex coords
+        for (unsigned int i = 0; i < num_texgens; i++)
+        {
+          float projection = invW;
+          float q = job.TexSlopes[i][2].GetValueAt(dx, dy) * invW;
+          if (q != 0.0f)
+            projection = invW / q;
+
+          pixel.Uv[i][0] = job.TexSlopes[i][0].GetValueAt(dx, dy) * projection;
+          pixel.Uv[i][1] = job.TexSlopes[i][1].GetValueAt(dx, dy) * projection;
+        }
       }
     }
-  }
 
   for (unsigned int i = 0; i < bp.genMode.numindstages; i++)
   {
     u32 texmap = bp.tevindref.getTexMap(i);
     u32 texcoord = bp.tevindref.getTexCoord(i);
 
-    CalculateLOD(bp, rasterBlock, &rasterBlock.IndirectLod[i], &rasterBlock.IndirectLinear[i], texmap,
-                 texcoord);
+    CalculateLOD(bp, rasterBlock, &rasterBlock.IndirectLod[i], &rasterBlock.IndirectLinear[i],
+                 texmap, texcoord);
   }
 
-  for (unsigned int i = 0; i <= bp.genMode.numtevstages; i++)
+  // CalculateLOD for each TEV stage that samples a texture, with what only depends on bp done
+  // beforehand (PrepareLodPrograms).
+  const BatchState& state = *job.state;
+  for (u32 k = 0; k < state.num_lod_programs; k++)
   {
-    int stageOdd = i & 1;
-    const TwoTevStageOrders& order = bp.tevorders[i >> 1];
-    if (order.getEnable(stageOdd))
-    {
-      u32 texmap = order.getTexMap(stageOdd);
-      u32 texcoord = order.getTexCoord(stageOdd);
+    const BatchState::LodProgram& program = state.lod_programs[k];
+    const float* uv00 = rasterBlock.Pixel[0][0].Uv[program.texcoord];
+    const float* uv10 = rasterBlock.Pixel[1][0].Uv[program.texcoord];
+    const float* uv01 = rasterBlock.Pixel[0][1].Uv[program.texcoord];
 
-      CalculateLOD(bp, rasterBlock, &rasterBlock.TextureLod[i], &rasterBlock.TextureLinear[i], texmap,
-                   texcoord);
-    }
+    const float dudx = fabsf(uv00[0] - uv10[0]);
+    const float dvdx = fabsf(uv00[1] - uv10[1]);
+    const float dudy = fabsf(uv00[0] - uv01[0]);
+    const float dvdy = fabsf(uv00[1] - uv01[1]);
+    const float sDelta = program.diagonal ? dudx + dudy : std::max(dudx, dudy);
+    const float tDelta = program.diagonal ? dvdx + dvdy : std::max(dvdx, dvdy);
+
+    // get LOD in s28.4
+    s32 lod = FixedLog2(std::max(sDelta, tDelta)) + program.bias;
+    rasterBlock.TextureLinear[program.stage] = lod > 0 ? program.min_linear : program.mag_linear;
+    // NOTE: The order of comparisons for this clamp check matters.
+    if (lod > program.max_lod)
+      lod = program.max_lod;
+    else if (lod < program.min_lod)
+      lod = program.min_lod;
+    rasterBlock.TextureLod[program.stage] = lod;
   }
 }
 
@@ -2446,8 +2489,8 @@ public:
   }
 
 private:
-  void SetZSlope(const OutputVertexData* v0, const OutputVertexData* v1,
-                 const OutputVertexData* v2, s32 x_off, s32 y_off)
+  void SetZSlope(const OutputVertexData* v0, const OutputVertexData* v1, const OutputVertexData* v2,
+                 s32 x_off, s32 y_off)
   {
     if (m_zfreeze)
       return;
