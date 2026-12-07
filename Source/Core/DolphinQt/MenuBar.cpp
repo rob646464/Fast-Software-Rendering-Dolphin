@@ -678,12 +678,12 @@ void MenuBar::AddHelpMenu()
   });
   QAction* github = help_menu->addAction(tr("&GitHub Repository"));
   connect(github, &QAction::triggered, this, [] {
-    QDesktopServices::openUrl(QUrl(QStringLiteral("https://github.com/dolphin-emu/dolphin")));
+    QDesktopServices::openUrl(QUrl(QStringLiteral("https://github.com/rob646464/Fast-Software-Rendering-Dolphin")));
   });
   QAction* bugtracker = help_menu->addAction(tr("&Bug Tracker"));
   connect(bugtracker, &QAction::triggered, this, [] {
     QDesktopServices::openUrl(
-        QUrl(QStringLiteral("https://bugs.dolphin-emu.org/projects/emulator")));
+        QUrl(QStringLiteral("https://github.com/rob646464/Fast-Software-Rendering-Dolphin/issues")));
   });
 
   if (AutoUpdateChecker::SystemSupportsAutoUpdates())

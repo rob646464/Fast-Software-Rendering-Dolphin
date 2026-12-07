@@ -311,7 +311,7 @@ void ConvertDialog::Convert()
   if (std::ranges::any_of(m_files, &UICommon::GameFile::IsNKit))
   {
     if (!ShowAreYouSureDialog(
-            tr("Dolphin can't convert NKit files to non-NKit files. Converting an NKit file in "
+            tr("Shark Emulator can't convert NKit files to non-NKit files. Converting an NKit file in "
                "Dolphin will result in another NKit file.\n"
                "\n"
                "If you want to convert an NKit file to a non-NKit file, you can use the same "
@@ -511,7 +511,7 @@ void ConvertDialog::Convert()
       if (!success.get())
       {
         ModalMessageBox::critical(this, tr("Error"),
-                                  tr("Dolphin failed to complete the requested action."));
+                                  tr("Shark Emulator failed to complete the requested action."));
         return;
       }
 

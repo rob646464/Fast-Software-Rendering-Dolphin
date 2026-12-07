@@ -144,7 +144,7 @@ void SDLHintsWindow::CreateMainLayout()
   connect(m_tab_widget, &QTabWidget::currentChanged, this, &SDLHintsWindow::TabChanged);
 
   auto* const warning_text =
-      new QLabel(tr("Dolphin must be restarted for these changes to take effect."));
+      new QLabel(tr("Shark Emulator must be restarted for these changes to take effect."));
   warning_text->setWordWrap(true);
 
   // Create main layout

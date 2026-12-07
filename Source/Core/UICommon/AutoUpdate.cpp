@@ -145,11 +145,8 @@ std::string GenerateChangelog(const picojson::array& versions)
 
 bool AutoUpdateChecker::SystemSupportsAutoUpdates()
 {
-#if defined(AUTOUPDATE) && defined(OS_SUPPORTS_UPDATER)
-  return true;
-#else
+  // Shark Emulator has no update server: Dolphin's would replace it with an official build.
   return false;
-#endif
 }
 
 static std::string GetPlatformID()

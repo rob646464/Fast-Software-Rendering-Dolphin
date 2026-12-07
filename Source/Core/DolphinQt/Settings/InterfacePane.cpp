@@ -302,7 +302,7 @@ void InterfacePane::OnLanguageChanged()
 {
   ModalMessageBox::information(
       this, tr("Restart Required"),
-      tr("You must restart Dolphin in order for the change to take effect."));
+      tr("You must restart Shark Emulator in order for the change to take effect."));
 }
 
 void InterfacePane::OnEmulationStateChanged(Core::State state)
