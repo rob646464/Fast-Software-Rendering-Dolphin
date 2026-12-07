@@ -28,7 +28,7 @@ Dolphin's original software renderer is the reference for how the GameCube/Wii G
 
 ### How accuracy is checked
 
-Every change is tested against Dolphin's original software renderer. Every EFB copy and every encoded copy output is hashed, single-core, across the 14 FifoCI test traces and about 20 real games, plus three TASVideos input movies played into real gameplay. A built-in check mode (`DOLPHIN_SW_BLOCKS=2`) also runs every 2x2 pixel block through both the fast path and the original per-pixel code and compares the results. Speed changes have to produce identical output. Output only changes on purpose, for the accuracy fixes listed above.
+Every change is tested against Dolphin's original software renderer. Every EFB copy and every encoded copy output is hashed, single-core, across the 14 FifoCI test traces and about 20 real games, plus TASVideos input movies played into real gameplay. A built-in check mode (`DOLPHIN_SW_BLOCKS=2`) also runs every 2x2 pixel block through both the fast path and the original per-pixel code and compares the results. Speed changes have to produce identical output. Output only changes on purpose, for the accuracy fixes listed above.
 
 ## Speed
 
