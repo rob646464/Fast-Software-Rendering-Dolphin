@@ -1,5 +1,8 @@
 <p align="center">
-  <img src="Data/branding/shark-emulator-logo.png" alt="Shark Emulator" width="560">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="Data/branding/shark-emulator-logo-dark.png">
+    <img src="Data/branding/shark-emulator-logo.png" alt="Shark Emulator" width="560">
+  </picture>
 </p>
 
 # Shark Emulator
