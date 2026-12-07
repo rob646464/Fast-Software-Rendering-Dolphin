@@ -168,7 +168,7 @@ void Settings::ApplyStyle()
 
   const bool use_fusion{style_type == StyleType::FusionLight ||
                         style_type == StyleType::FusionDarkGray ||
-                        style_type == StyleType::FusionDark};
+                        style_type == StyleType::FusionDark || style_type == StyleType::SharkPurple};
   static const QString s_initial_style_name{QApplication::style()->name()};
   const QString style_name{use_fusion ? QStringLiteral("fusion") : s_initial_style_name};
   if (QApplication::style()->name() != style_name)
@@ -331,6 +331,62 @@ void Settings::ApplyStyle()
     palette.setColor(QPalette::All, QPalette::LinkVisited, QColor(110, 70, 150));
     palette.setColor(QPalette::Disabled, QPalette::LinkVisited, QColor(110, 70, 150).darker());
   }
+  else if (style_type == StyleType::SharkPurple)
+  {
+    const QColor window(35, 24, 50);
+    const QColor base(24, 16, 36);
+    const QColor alternate_base(32, 22, 46);
+    const QColor button(48, 33, 70);
+    const QColor text(228, 218, 245);
+    const QColor disabled_text(112, 96, 135);
+    const QColor accent(132, 80, 210);
+    const QColor link(186, 150, 255);
+
+    palette.setColor(QPalette::All, QPalette::Window, window);
+    palette.setColor(QPalette::Disabled, QPalette::Window, window);
+    palette.setColor(QPalette::All, QPalette::WindowText, text);
+    palette.setColor(QPalette::Disabled, QPalette::WindowText, disabled_text);
+    palette.setColor(QPalette::All, QPalette::Base, base);
+    palette.setColor(QPalette::Disabled, QPalette::Base, window);
+    palette.setColor(QPalette::All, QPalette::AlternateBase, alternate_base);
+    palette.setColor(QPalette::Disabled, QPalette::AlternateBase, alternate_base);
+    palette.setColor(QPalette::All, QPalette::ToolTipBase, QColor(44, 30, 64));
+    palette.setColor(QPalette::Disabled, QPalette::ToolTipBase, QColor(44, 30, 64));
+    palette.setColor(QPalette::All, QPalette::ToolTipText, text);
+    palette.setColor(QPalette::Disabled, QPalette::ToolTipText, text);
+    palette.setColor(QPalette::All, QPalette::PlaceholderText, QColor(128, 112, 152));
+    palette.setColor(QPalette::Disabled, QPalette::PlaceholderText, QColor(128, 112, 152));
+    palette.setColor(QPalette::All, QPalette::Text, text);
+    palette.setColor(QPalette::Disabled, QPalette::Text, disabled_text);
+    palette.setColor(QPalette::All, QPalette::Button, button);
+    palette.setColor(QPalette::Disabled, QPalette::Button, QColor(40, 28, 58));
+    palette.setColor(QPalette::All, QPalette::ButtonText, text);
+    palette.setColor(QPalette::Disabled, QPalette::ButtonText, disabled_text);
+    palette.setColor(QPalette::All, QPalette::BrightText, QColor(255, 255, 255));
+    palette.setColor(QPalette::Disabled, QPalette::BrightText, QColor(255, 255, 255));
+    palette.setColor(QPalette::All, QPalette::Light, QColor(72, 54, 100));
+    palette.setColor(QPalette::Disabled, QPalette::Light, QColor(58, 44, 82));
+    palette.setColor(QPalette::All, QPalette::Midlight, QColor(58, 42, 84));
+    palette.setColor(QPalette::Disabled, QPalette::Midlight, QColor(50, 36, 72));
+    palette.setColor(QPalette::All, QPalette::Dark, QColor(16, 10, 25));
+    palette.setColor(QPalette::Disabled, QPalette::Dark, QColor(16, 10, 25));
+    palette.setColor(QPalette::All, QPalette::Mid, QColor(42, 29, 61));
+    palette.setColor(QPalette::Disabled, QPalette::Mid, QColor(42, 29, 61));
+    palette.setColor(QPalette::All, QPalette::Shadow, QColor(8, 4, 14));
+    palette.setColor(QPalette::Disabled, QPalette::Shadow, QColor(8, 4, 14));
+    palette.setColor(QPalette::All, QPalette::Highlight, accent);
+    palette.setColor(QPalette::Disabled, QPalette::Highlight, accent.darker());
+#if QT_VERSION >= QT_VERSION_CHECK(6, 6, 0)
+    palette.setColor(QPalette::All, QPalette::Accent, accent);
+    palette.setColor(QPalette::Disabled, QPalette::Accent, accent.darker());
+#endif
+    palette.setColor(QPalette::All, QPalette::HighlightedText, QColor(255, 255, 255));
+    palette.setColor(QPalette::Disabled, QPalette::HighlightedText, disabled_text);
+    palette.setColor(QPalette::All, QPalette::Link, link);
+    palette.setColor(QPalette::Disabled, QPalette::Link, link.darker());
+    palette.setColor(QPalette::All, QPalette::LinkVisited, link);
+    palette.setColor(QPalette::Disabled, QPalette::LinkVisited, link.darker());
+  }
 #ifdef _WIN32
   // Unlike other OSes we don't automatically get a default dark theme on Windows.
   // We manually load a dark palette for our included "(Dark)" style,
@@ -429,9 +485,10 @@ Settings::StyleType Settings::GetStyleType() const
     }
   }
 
-  // if the style type is unset or invalid, try the old enabled flag instead
+  // if the style type is unset or invalid, try the old enabled flag instead, and otherwise use
+  // Shark's own theme
   const bool enabled = GetQSettings().value(QStringLiteral("userstyle/enabled"), false).toBool();
-  return enabled ? StyleType::User : StyleType::System;
+  return enabled ? StyleType::User : StyleType::SharkPurple;
 }
 
 void Settings::SetStyleType(StyleType type)

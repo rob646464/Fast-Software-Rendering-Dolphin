@@ -152,6 +152,8 @@ void InterfacePane::CreateUI()
 
   auto userstyle_search_results = Common::DoFileSearch(File::GetUserPath(D_STYLES_IDX));
 
+  m_combobox_userstyle->addItem(tr("(Shark Purple)"),
+                                static_cast<int>(Settings::StyleType::SharkPurple));
   m_combobox_userstyle->addItem(tr("(System)"), static_cast<int>(Settings::StyleType::System));
 
   // TODO: Support forcing light/dark on other OSes too.

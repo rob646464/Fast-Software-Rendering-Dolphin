@@ -14,6 +14,7 @@ Dolphin's original software renderer is the reference for how the GameCube/Wii G
 ## What's different from Dolphin
 
 - **Software renderer only.** The hardware backends (Direct3D, Vulkan, OpenGL rendering, Metal) are removed. OpenGL is still used to put the finished frames on screen, so post-processing shaders (CRT filters and so on) keep working.
+- **Its own look.** A dark purple theme is the default (it's "(Shark Purple)" under Config > Interface > Style, next to Dolphin's styles).
 - **No analytics or auto-updates.** Shark never sends usage data, and it doesn't check Dolphin's update server (that would replace it with an official Dolphin build).
 - **Single-core only.** Dual-core mode trades accuracy for speed, so it's gone, along with the options that only apply to the hardware backends.
 - **Much faster software rendering**, through host-side optimizations that don't change any emulated behavior:

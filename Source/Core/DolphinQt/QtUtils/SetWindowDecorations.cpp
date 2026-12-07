@@ -18,6 +18,22 @@ namespace
 
 void SetQWidgetWindowDecorations(QWidget* widget)
 {
+  // Shark's purple theme also colors the title bar (Windows 11; ignored on older versions).
+  const bool purple = Settings::Instance().GetStyleType() == Settings::StyleType::SharkPurple;
+  constexpr DWORD border_color_attribute = 34;    // DWMWA_BORDER_COLOR
+  constexpr DWORD caption_color_attribute = 35;   // DWMWA_CAPTION_COLOR
+  constexpr DWORD text_color_attribute = 36;      // DWMWA_TEXT_COLOR
+  constexpr COLORREF default_color = 0xFFFFFFFF;  // DWMWA_COLOR_DEFAULT
+  const COLORREF border_color = purple ? RGB(96, 62, 150) : default_color;
+  const COLORREF caption_color = purple ? RGB(35, 24, 50) : default_color;
+  const COLORREF text_color = purple ? RGB(228, 218, 245) : default_color;
+  DwmSetWindowAttribute(HWND(widget->winId()), border_color_attribute, &border_color,
+                        DWORD(sizeof(border_color)));
+  DwmSetWindowAttribute(HWND(widget->winId()), caption_color_attribute, &caption_color,
+                        DWORD(sizeof(caption_color)));
+  DwmSetWindowAttribute(HWND(widget->winId()), text_color_attribute, &text_color,
+                        DWORD(sizeof(text_color)));
+
   if (!Settings::Instance().IsThemeDark())
     return;
 
