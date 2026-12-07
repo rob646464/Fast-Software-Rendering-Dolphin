@@ -16,7 +16,7 @@ if (WIN32)
 
   set_target_properties(dolphin-tool PROPERTIES
     DEBUG_POSTFIX    D
-    OUTPUT_NAME      DolphinTool
+    OUTPUT_NAME      SharkTool
   )
 endif()
 

@@ -145,7 +145,7 @@ std::string GenerateChangelog(const picojson::array& versions)
 
 bool AutoUpdateChecker::SystemSupportsAutoUpdates()
 {
-  // Shark Emulator has no update server: Dolphin's would replace it with an official build.
+  // Shark has no update server: Dolphin's would replace it with an official build.
   return false;
 }
 
@@ -197,7 +197,7 @@ void AutoUpdateChecker::CheckForUpdate(std::string_view update_track,
   if (s_update_triggered)
   {
     if (check_type == CheckType::Manual)
-      SuccessAlertFmtT("A Dolphin update is already scheduled for the next time it closes.");
+      SuccessAlertFmtT("A Shark update is already scheduled for the next time it closes.");
 
     return;
   }

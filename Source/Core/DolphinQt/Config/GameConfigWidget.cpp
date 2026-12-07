@@ -202,7 +202,7 @@ void GameConfigWidget::CreateWidgets()
       "Italics mark default game settings, bold marks user settings.\nRight-click to remove user "
       "settings.\nGraphics tabs don't display the value of a default game setting.");
 
-  auto* const help_label = new QLabel(tr("These settings override core Shark Emulator settings."));
+  auto* const help_label = new QLabel(tr("These settings override core Shark settings."));
 
   auto* const help_widget =
       QtUtils::CreateIconWarning(this, QStyle::SP_MessageBoxQuestion, help_label);

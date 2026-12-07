@@ -76,7 +76,7 @@ QPointer<MenuBar> MenuBar::s_menu_bar;
 QString MenuBar::GetSignatureSelector() const
 {
   return QStringLiteral("%1 (*.dsy);; %2 (*.csv);; %3 (*.mega)")
-      .arg(tr("Dolphin Signature File"), tr("Dolphin Signature CSV File"),
+      .arg(tr("Shark Signature File"), tr("Shark Signature CSV File"),
            tr("WiiTools Signature MEGA File"));
 }
 
@@ -678,12 +678,12 @@ void MenuBar::AddHelpMenu()
   });
   QAction* github = help_menu->addAction(tr("&GitHub Repository"));
   connect(github, &QAction::triggered, this, [] {
-    QDesktopServices::openUrl(QUrl(QStringLiteral("https://github.com/rob646464/Fast-Software-Rendering-Dolphin")));
+    QDesktopServices::openUrl(QUrl(QStringLiteral("https://github.com/rob646464/Shark-Emulator")));
   });
   QAction* bugtracker = help_menu->addAction(tr("&Bug Tracker"));
   connect(bugtracker, &QAction::triggered, this, [] {
     QDesktopServices::openUrl(
-        QUrl(QStringLiteral("https://github.com/rob646464/Fast-Software-Rendering-Dolphin/issues")));
+        QUrl(QStringLiteral("https://github.com/rob646464/Shark-Emulator/issues")));
   });
 
   if (AutoUpdateChecker::SystemSupportsAutoUpdates())
@@ -1774,7 +1774,7 @@ void MenuBar::LoadOtherSymbolMap()
 {
   const QString file = DolphinFileDialog::getOpenFileName(
       this, tr("Load Map File"), QString::fromStdString(File::GetUserPath(D_MAPS_IDX)),
-      tr("Dolphin Map File (*.map)"));
+      tr("Shark Map File (*.map)"));
 
   if (file.isEmpty())
     return;
@@ -1791,7 +1791,7 @@ void MenuBar::LoadBadSymbolMap()
 {
   const QString file = DolphinFileDialog::getOpenFileName(
       this, tr("Load Map File"), QString::fromStdString(File::GetUserPath(D_MAPS_IDX)),
-      tr("Dolphin Map File (*.map)"));
+      tr("Shark Map File (*.map)"));
 
   if (file.isEmpty())
     return;
@@ -1810,7 +1810,7 @@ void MenuBar::SaveSymbolMapAs()
   const QString file = DolphinFileDialog::getSaveFileName(
       this, tr("Save Map File"),
       QString::fromStdString(File::GetUserPath(D_MAPS_IDX) + "/" + title_id_str + ".map"),
-      tr("Dolphin Map File (*.map)"));
+      tr("Shark Map File (*.map)"));
 
   if (file.isEmpty())
     return;

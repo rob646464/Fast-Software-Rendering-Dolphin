@@ -707,7 +707,7 @@ bool PopulateConfig(GLContext* m_main_gl_context)
     // We also try to get a non-msaa fb, so this only happens when forced by the driver.
     PanicAlertFmtT(
         "The graphics driver is forcibly enabling anti-aliasing for Dolphin. You need to "
-        "turn this off in the graphics driver's settings in order for Dolphin to work.\n\n"
+        "turn this off in the graphics driver's settings in order for Shark to work.\n\n"
         "(MSAA with {0} samples found on default framebuffer)",
         samples);
     bSuccess = false;

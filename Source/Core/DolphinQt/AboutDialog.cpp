@@ -17,7 +17,7 @@
 
 AboutDialog::AboutDialog(QWidget* parent) : QDialog(parent)
 {
-  setWindowTitle(tr("About Shark Emulator"));
+  setWindowTitle(tr("About Shark"));
 
   QString branch_str = QString::fromStdString(Common::GetScmBranchStr());
   const int commits_ahead = Common::GetScmCommitsAheadMaster();
@@ -39,7 +39,7 @@ AboutDialog::AboutDialog(QWidget* parent) : QDialog(parent)
 
   const QString text =
       QStringLiteral(R"(
-<p style='font-size:38pt; font-weight:400;'>Shark Emulator</p>
+<p style='font-size:38pt; font-weight:400;'>Shark</p>
 
 <p style='font-size:18pt;'>%VERSION_STRING%</p>
 
@@ -51,7 +51,7 @@ AboutDialog::AboutDialog(QWidget* parent) : QDialog(parent)
 </p>
 
 <p>
-%CHECK_FOR_UPDATES%: <a href='https://github.com/rob646464/Fast-Software-Rendering-Dolphin'>github.com/rob646464/Fast-Software-Rendering-Dolphin</a>
+%CHECK_FOR_UPDATES%: <a href='https://github.com/rob646464/Shark-Emulator'>github.com/rob646464/Shark-Emulator</a>
 </p>
 
 <p>
@@ -65,7 +65,7 @@ AboutDialog::AboutDialog(QWidget* parent) : QDialog(parent)
 <p>
 <a href='https://github.com/dolphin-emu/dolphin/blob/master/COPYING'>%LICENSE%</a> |
 <a href='https://github.com/dolphin-emu/dolphin/graphs/contributors'>%AUTHORS%</a> |
-<a href='https://github.com/rob646464/Fast-Software-Rendering-Dolphin/issues'>%SUPPORT%</a>
+<a href='https://github.com/rob646464/Shark-Emulator/issues'>%SUPPORT%</a>
 )")
           .replace(QStringLiteral("%VERSION_STRING%"),
                    QString::fromUtf8(Common::GetScmDescStr().c_str()))
@@ -87,7 +87,7 @@ AboutDialog::AboutDialog(QWidget* parent) : QDialog(parent)
                    // is "free" as in "freedom" - it refers to certain properties of the
                    // software's license, not the software's price. (It is true that Dolphin
                    // can be downloaded at no cost, but that's not what this message says.)
-                   tr("Shark Emulator is an accuracy-focused, software-rendered fork of Dolphin, the free and "
+                   tr("Shark is an accuracy-focused, software-rendered fork of Dolphin, the free and "
                       "open-source GameCube and Wii emulator."))
           .replace(QStringLiteral("%GAMES_YOU_OWN%"),
                    tr("This software should not be used to play games you do not legally own."))

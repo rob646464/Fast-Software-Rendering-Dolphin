@@ -9,7 +9,7 @@
 
 namespace Common
 {
-#define EMULATOR_NAME "Shark Emulator"
+#define EMULATOR_NAME "Shark"
 
 #ifdef _DEBUG
 #define BUILD_TYPE_STR "Debug "

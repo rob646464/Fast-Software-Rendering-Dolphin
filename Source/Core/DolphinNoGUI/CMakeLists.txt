@@ -28,7 +28,7 @@ if (WIN32)
 
   set_target_properties(dolphin-nogui PROPERTIES
     DEBUG_POSTFIX    D
-    OUTPUT_NAME      DolphinNoGUI
+    OUTPUT_NAME      SharkNoGUI
   )
 else()
   set_target_properties(dolphin-nogui PROPERTIES OUTPUT_NAME dolphin-emu-nogui)

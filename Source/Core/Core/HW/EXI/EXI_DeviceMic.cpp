@@ -78,7 +78,7 @@ private:
 
   std::string GetCubebStreamName() const override
   {
-    return fmt::format("Dolphin Emulated GameCube Microphone {}", m_index);
+    return fmt::format("Shark Emulated GameCube Microphone {}", m_index);
   }
 
   s16 GetVolumeModifier() const override

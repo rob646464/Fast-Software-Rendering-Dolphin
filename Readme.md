@@ -1,19 +1,20 @@
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="Data/branding/shark-emulator-logo-dark.png">
-    <img src="Data/branding/shark-emulator-logo.png" alt="Shark Emulator" width="560">
+    <img src="Data/branding/shark-emulator-logo.png" alt="Shark" width="560">
   </picture>
 </p>
 
-# Shark Emulator
+# Shark
 
-Shark Emulator is a GameCube and Wii emulator built on [Dolphin](https://github.com/dolphin-emu/dolphin), focused on accuracy. It renders everything with Dolphin's **software renderer**, which draws every pixel on the CPU the way the console's GPU does, instead of approximating the GPU with shaders on your graphics card.
+Shark is a GameCube and Wii emulator built on [Dolphin](https://github.com/dolphin-emu/dolphin), focused on accuracy. It renders everything with Dolphin's **software renderer**, which draws every pixel on the CPU the way the console's GPU does, instead of approximating the GPU with shaders on your graphics card.
 
-Dolphin's original software renderer is the reference for how the GameCube/Wii GPU should look, but it's far too slow to play games with. Shark Emulator rebuilds that renderer so it runs at full speed in real games, while giving the same output pixel for pixel, apart from a few fixes that make it match the real hardware more closely.
+Dolphin's original software renderer is the reference for how the GameCube/Wii GPU should look, but it's far too slow to play games with. Shark rebuilds that renderer so it runs at full speed in real games, while giving the same output pixel for pixel, apart from a few fixes that make it match the real hardware more closely.
 
 ## What's different from Dolphin
 
 - **Software renderer only.** The hardware backends (Direct3D, Vulkan, OpenGL rendering, Metal) are removed. OpenGL is still used to put the finished frames on screen, so post-processing shaders (CRT filters and so on) keep working.
+- **No analytics or auto-updates.** Shark never sends usage data, and it doesn't check Dolphin's update server (that would replace it with an official Dolphin build).
 - **Single-core only.** Dual-core mode trades accuracy for speed, so it's gone, along with the options that only apply to the hardware backends.
 - **Much faster software rendering**, through host-side optimizations that don't change any emulated behavior:
   - multithreaded rasterization that stays bit-exact with single-threaded output
@@ -32,9 +33,9 @@ Every change is tested against Dolphin's original software renderer. Every EFB c
 
 ## Speed
 
-Measured on an Intel i9-12900KS, unthrottled. These were measured at an earlier Shark Emulator build, and the current one is faster:
+Measured on an Intel i9-12900KS, unthrottled. These were measured at an earlier Shark build, and the current one is faster:
 
-| | Dolphin's software renderer | Shark Emulator |
+| | Dolphin's software renderer | Shark |
 |---|---|---|
 | FifoCI test traces (geometric mean fps) | 2.85 | 54.8 |
 | F-Zero GX (fps, first 40 s) | 28.5 | 116.6 |
@@ -57,18 +58,18 @@ Tip for Windows on Intel hybrid CPUs (12th gen and later): keep the game window 
 On Windows, with Visual Studio 2022 and CMake:
 
 ```
-git clone --recursive https://github.com/rob646464/Fast-Software-Rendering-Dolphin.git
-cd Fast-Software-Rendering-Dolphin
+git clone --recursive https://github.com/rob646464/Shark-Emulator.git
+cd Shark-Emulator
 cmake --preset visualstudio-release-x64
 cmake --build --preset visualstudio-build-release-x64 --target dolphin-emu
 ```
 
-The program is `build\release\x64\Binaries\Dolphin.exe`. Shark Emulator keeps Dolphin's user folder, so it uses the same settings, saves and game list as an installed Dolphin.
+The program is `build\release\x64\Binaries\Shark.exe`. Shark keeps Dolphin's user folder, so it uses the same settings, saves and game list as an installed Dolphin.
 
 ## Credits and license
 
-Shark Emulator is a fork of [Dolphin](https://github.com/dolphin-emu/dolphin), and nearly all of it is the work of the [Dolphin team and contributors](https://github.com/dolphin-emu/dolphin/graphs/contributors). It's licensed the same way: GNU General Public License, version 2 or later (GPLv2+). See [COPYING](COPYING) and [LICENSES](LICENSES).
+Shark is a fork of [Dolphin](https://github.com/dolphin-emu/dolphin), and nearly all of it is the work of the [Dolphin team and contributors](https://github.com/dolphin-emu/dolphin/graphs/contributors). It's licensed the same way: GNU General Public License, version 2 or later (GPLv2+). See [COPYING](COPYING) and [LICENSES](LICENSES).
 
-Shark Emulator is not affiliated with or endorsed by the Dolphin team or Nintendo. "GameCube" and "Wii" are trademarks of Nintendo. Only use it with games you own.
+Shark is not affiliated with or endorsed by the Dolphin team or Nintendo. "GameCube" and "Wii" are trademarks of Nintendo. Only use it with games you own.
 
-Please report Shark Emulator problems on [this repository's issue tracker](https://github.com/rob646464/Fast-Software-Rendering-Dolphin/issues), not to the Dolphin team.
+Please report Shark problems on [this repository's issue tracker](https://github.com/rob646464/Shark-Emulator/issues), not to the Dolphin team.
