@@ -4,6 +4,7 @@
 #include "VideoBackends/Software/Tev.h"
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cmath>
 #include <cstddef>
@@ -747,6 +748,118 @@ void Tev::Draw()
   DrawOutput(bp, output, Position, RawTexColor);
 }
 
+// The fog factor for the exponential fog modes, as the original per-pixel code computed it with pow.
+// fog is the clamped fog value (0 to 1, or NaN).
+static s32 ExpFogIntReference(FogType fsel, float fog)
+{
+  switch (fsel)
+  {
+  case FogType::Exp:
+    fog = 1.0f - pow(2.0f, -8.0f * fog);
+    break;
+  case FogType::ExpSq:
+    fog = 1.0f - pow(2.0f, -8.0f * fog * fog);
+    break;
+  case FogType::BackwardsExp:
+    fog = 1.0f - fog;
+    fog = pow(2.0f, -8.0f * fog);
+    break;
+  case FogType::BackwardsExpSq:
+    fog = 1.0f - fog;
+    fog = pow(2.0f, -8.0f * fog * fog);
+    break;
+  default:
+    break;
+  }
+  return static_cast<s32>((u32)(fog * 256));
+}
+
+namespace
+{
+// ExpFogIntReference has only 257 possible results and is monotonic in fog over [+0, 1], so for each
+// exponential mode it is stored as the runs of fog values (as float bits, which order like the
+// floats here) that give the same result: a lookup instead of pow per pixel. The runs are found
+// with the same pow at startup (on x86-64 Windows, the lookup was checked against pow for every
+// float in the range). To find the run quickly, the bits are split into buckets of 2^17 values,
+// each of which knows the run its first value is in: the runs after it that start in the bucket
+// are then few.
+constexpr u32 FOG_ONE_BITS = 0x3f800000;  // 1.0f
+constexpr u32 FOG_BUCKET_SHIFT = 17;
+
+struct ExpFogCurve
+{
+  u32 count = 0;
+  // The first bits of each run, then ~0 (so that a run is always followed by a larger start).
+  std::array<u32, 258> start{};
+  std::array<s32, 258> value{};
+  std::array<u16, (FOG_ONE_BITS >> FOG_BUCKET_SHIFT) + 1> bucket_run{};
+};
+
+ExpFogCurve BuildExpFogCurve(FogType fsel)
+{
+  ExpFogCurve curve;
+  const auto at = [fsel](u32 bits) { return ExpFogIntReference(fsel, std::bit_cast<float>(bits)); };
+  u32 lo = 0;
+  while (true)
+  {
+    const s32 v = at(lo);
+    // The last bits in [lo, 1.0f] that still give v.
+    u32 good = lo, bad = FOG_ONE_BITS + 1;
+    while (bad - good > 1)
+    {
+      const u32 mid = good + (bad - good) / 2;
+      (at(mid) == v ? good : bad) = mid;
+    }
+    if (curve.count == curve.start.size())  // more runs than results: not monotonic, use pow
+      return ExpFogCurve{};
+    curve.start[curve.count] = lo;
+    curve.value[curve.count] = v;
+    curve.count++;
+    if (good == FOG_ONE_BITS)
+      break;
+    lo = good + 1;
+  }
+  return curve;
+}
+
+ExpFogCurve BuildExpFogCurveWithBuckets(FogType fsel)
+{
+  ExpFogCurve curve = BuildExpFogCurve(fsel);
+  if (curve.count == 0 || curve.count == curve.start.size())
+    return ExpFogCurve{};
+  curve.start[curve.count] = ~u32(0);
+  u32 run = 0;
+  for (u32 bucket = 0; bucket < curve.bucket_run.size(); bucket++)
+  {
+    while (curve.start[run + 1] <= bucket << FOG_BUCKET_SHIFT)
+      run++;
+    curve.bucket_run[bucket] = static_cast<u16>(run);
+  }
+  return curve;
+}
+
+const std::array<ExpFogCurve, 4> s_exp_fog_curves = {
+    BuildExpFogCurveWithBuckets(FogType::Exp), BuildExpFogCurveWithBuckets(FogType::ExpSq),
+    BuildExpFogCurveWithBuckets(FogType::BackwardsExp),
+    BuildExpFogCurveWithBuckets(FogType::BackwardsExpSq)};
+}  // namespace
+
+// The fog factor (0 to 256) for a clamped fog value, as ScalarFogInt computes it.
+static inline s32 FogInt(FogType fsel, float fog)
+{
+  const u32 mode = static_cast<u32>(fsel);
+  const u32 bits = std::bit_cast<u32>(fog);
+  if (mode < 4 || mode > 7)
+    return static_cast<s32>((u32)(fog * 256));
+  const ExpFogCurve& curve = s_exp_fog_curves[mode - 4];
+  if (bits > FOG_ONE_BITS || curve.count == 0)  // -0, NaN, or no table
+    return ExpFogIntReference(fsel, fog);
+  u32 run = curve.bucket_run[bits >> FOG_BUCKET_SHIFT];
+  while (curve.start[run + 1] <= bits)
+    run++;
+  return curve.value[run];
+}
+
 DOLPHIN_FORCE_INLINE s32 Tev::ScalarFogInt(const BPMemory& bp, const s32* position)
 {
   float ze;
@@ -783,29 +896,8 @@ DOLPHIN_FORCE_INLINE s32 Tev::ScalarFogInt(const BPMemory& bp, const s32* positi
   ze -= m_fog_c;
 
   // clamp 0 to 1
-  float fog = std::clamp(ze, 0.f, 1.f);
-
-  switch (bp.fog.c_proj_fsel.fsel)
-  {
-  case FogType::Exp:
-    fog = 1.0f - pow(2.0f, -8.0f * fog);
-    break;
-  case FogType::ExpSq:
-    fog = 1.0f - pow(2.0f, -8.0f * fog * fog);
-    break;
-  case FogType::BackwardsExp:
-    fog = 1.0f - fog;
-    fog = pow(2.0f, -8.0f * fog);
-    break;
-  case FogType::BackwardsExpSq:
-    fog = 1.0f - fog;
-    fog = pow(2.0f, -8.0f * fog * fog);
-    break;
-  default:
-    break;
-  }
-
-  return static_cast<s32>((u32)(fog * 256));
+  const float fog = std::clamp(ze, 0.f, 1.f);
+  return FogInt(bp.fog.c_proj_fsel.fsel, fog);
 }
 
 DOLPHIN_FORCE_INLINE void Tev::DrawOutput(const BPMemory& bp, u8* output, s32* position,
@@ -1189,10 +1281,7 @@ bool Tev::SameCarryState(const Tev& other) const
 bool Tev::BlockFog(const BlockPixels& px, s32* fog_int)
 {
   const BPMemory& bp = m_state->bp;
-  // Only linear fog (and the invalid modes, which act like it): the others use pow.
   const FogType fsel = bp.fog.c_proj_fsel.fsel;
-  if (fsel != FogType::Linear && static_cast<u32>(fsel) != 1 && static_cast<u32>(fsel) != 3)
-    return false;
 
   const __m128i z = _mm_loadu_si128(reinterpret_cast<const __m128i*>(px.z));
   __m128 ze;
@@ -1232,8 +1321,16 @@ bool Tev::BlockFog(const BlockPixels& px, s32* fog_int)
   if (_mm_movemask_ps(_mm_cmpunord_ps(ze, ze)) != 0)
     return false;
   const __m128 fog = _mm_min_ps(_mm_max_ps(ze, _mm_setzero_ps()), _mm_set1_ps(1.0f));
-  _mm_store_si128(reinterpret_cast<__m128i*>(fog_int),
-                  _mm_cvttps_epi32(_mm_mul_ps(fog, _mm_set1_ps(256.0f))));
+  if (static_cast<u32>(fsel) < 4)  // linear fog (and the invalid modes, which act like it)
+  {
+    _mm_store_si128(reinterpret_cast<__m128i*>(fog_int),
+                    _mm_cvttps_epi32(_mm_mul_ps(fog, _mm_set1_ps(256.0f))));
+    return true;
+  }
+  alignas(16) float fog_value[4];
+  _mm_store_ps(fog_value, fog);
+  for (int i = 0; i < 4; i++)
+    fog_int[i] = FogInt(fsel, fog_value[i]);
   return true;
 }
 
