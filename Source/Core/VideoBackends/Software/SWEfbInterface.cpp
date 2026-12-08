@@ -742,6 +742,7 @@ void EncodeXFB(u8* xfb_in_ram, u32 memory_stride, const MathUtil::Rectangle<int>
 
   const int left = source_rect.left;
   const int right = source_rect.right;
+  const int width = right - left;
   const BPMemory& bp = bpmem;
   const bool clamp_top = bp.triggerEFBCopy.clamp_top;
   const bool clamp_bottom = bp.triggerEFBCopy.clamp_bottom;
@@ -821,26 +822,31 @@ void EncodeXFB(u8* xfb_in_ram, u32 memory_stride, const MathUtil::Rectangle<int>
 
       // Flipper clamps the border colors
       scanline[0] = scanline[1];
-      scanline[right + 1] = scanline[right];
+      scanline[width + 1] = scanline[width];
 
-      // And Downsample them to 4:2:2
-      for (int i = 1, x = left; x < right; i += 2, x += 2)
+      // And Downsample them to 4:2:2. (The scanline and the row that is written both start at the
+      // left edge of the source rectangle, wherever that is in the EFB.)
+      for (int i = 1; i <= width; i += 2)
       {
         // YU pixel
-        src_ptr[x].Y = scanline[i].Y + 16;
+        src_ptr[i - 1].Y = scanline[i].Y + 16;
         // we mix our color differences in 10 bit space so it will round more accurately
         // U[i] = 1/4 * U[i-1] + 1/2 * U[i] + 1/4 * U[i+1]
-        src_ptr[x].UV = 128 + ((scanline[i - 1].U + (scanline[i].U << 1) + scanline[i + 1].U) >> 2);
+        src_ptr[i - 1].UV =
+            128 + ((scanline[i - 1].U + (scanline[i].U << 1) + scanline[i + 1].U) >> 2);
 
         // YV pixel
-        src_ptr[x + 1].Y = scanline[i + 1].Y + 16;
+        src_ptr[i].Y = scanline[i + 1].Y + 16;
         // V[i] = 1/4 * V[i-1] + 1/2 * V[i] + 1/4 * V[i+1]
-        src_ptr[x + 1].UV =
-            128 + ((scanline[i - 1].V + (scanline[i].V << 1) + scanline[i + 1].V) >> 2);
+        src_ptr[i].UV = 128 + ((scanline[i - 1].V + (scanline[i].V << 1) + scanline[i + 1].V) >> 2);
       }
     }
   };
-  Rasterizer::RunParallel(encode_rows);
+  // A row of an odd width ends with a pixel pair whose second pixel is the first pixel of the next
+  // row (the stride is the width), which that row then overwrites if the rows are written in order.
+  const bool in_order = memory_stride < ((u32(width) + 1) & ~1u);
+  Rasterizer::RunParallel(encode_rows,
+                          in_order ? 0 : u32(width) * u32(source_rect.GetHeight()));
 
   const int src_width = source_rect.GetWidth();
   const int src_height = source_rect.GetHeight();
