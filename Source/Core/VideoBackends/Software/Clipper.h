@@ -5,13 +5,17 @@
 
 #include <memory>
 
+struct BPMemory;
 struct OutputVertexData;
+struct XFMemory;
 
+// xf and bp are the XF and BP state that the primitive is drawn with.
 namespace Clipper
 {
 void Init();
 
-void ProcessTriangle(OutputVertexData* v0, OutputVertexData* v1, OutputVertexData* v2);
+void ProcessTriangle(const XFMemory& xf, const BPMemory& bp, OutputVertexData* v0,
+                     OutputVertexData* v1, OutputVertexData* v2);
 
 // Receives the results of processing a triangle (ProcessTriangle with a sink).
 class TriangleSink
@@ -40,17 +44,20 @@ std::unique_ptr<ClipContext, ClipContextDeleter> CreateContext();
 
 // Processes a triangle like ProcessTriangle, but hands the results to sink instead of drawing,
 // using context as scratch space. Doesn't update statistics or any other global state.
-void ProcessTriangle(ClipContext& context, TriangleSink& sink, OutputVertexData* v0,
-                     OutputVertexData* v1, OutputVertexData* v2);
+void ProcessTriangle(ClipContext& context, TriangleSink& sink, const XFMemory& xf,
+                     const BPMemory& bp, OutputVertexData* v0, OutputVertexData* v1,
+                     OutputVertexData* v2);
 
-void ProcessLine(OutputVertexData* v0, OutputVertexData* v1);
+void ProcessLine(const XFMemory& xf, const BPMemory& bp, OutputVertexData* v0,
+                 OutputVertexData* v1);
 
-void ProcessPoint(OutputVertexData* v);
+void ProcessPoint(const XFMemory& xf, const BPMemory& bp, OutputVertexData* v);
 
 bool IsTriviallyRejected(const OutputVertexData* v0, const OutputVertexData* v1,
                          const OutputVertexData* v2);
 
-bool IsBackface(const OutputVertexData* v0, const OutputVertexData* v1, const OutputVertexData* v2);
+bool IsBackface(const XFMemory& xf, const OutputVertexData* v0, const OutputVertexData* v1,
+                const OutputVertexData* v2);
 
-void PerspectiveDivide(OutputVertexData* vertex);
+void PerspectiveDivide(const XFMemory& xf, OutputVertexData* vertex);
 }  // namespace Clipper

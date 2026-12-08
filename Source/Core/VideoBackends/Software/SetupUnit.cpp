@@ -9,9 +9,12 @@
 #include "VideoBackends/Software/Clipper.h"
 #include "VideoCommon/OpcodeDecoding.h"
 
-void SetupUnit::Init(OpcodeDecoder::Primitive primitive_type)
+void SetupUnit::Init(OpcodeDecoder::Primitive primitive_type, const XFMemory& xf,
+                     const BPMemory& bp)
 {
   m_PrimType = primitive_type;
+  m_xf = &xf;
+  m_bp = &bp;
 
   m_VertexCounter = 0;
   m_VertPointer[0] = &m_Vertices[0];
@@ -68,7 +71,7 @@ void SetupUnit::SetupQuad()
     return;
   }
 
-  Clipper::ProcessTriangle(m_VertPointer[0], m_VertPointer[1], m_VertPointer[2]);
+  Clipper::ProcessTriangle(*m_xf, *m_bp, m_VertPointer[0], m_VertPointer[1], m_VertPointer[2]);
 
   m_VertexCounter++;
   m_VertexCounter &= 3;
@@ -87,7 +90,7 @@ void SetupUnit::SetupTriangle()
     return;
   }
 
-  Clipper::ProcessTriangle(m_VertPointer[0], m_VertPointer[1], m_VertPointer[2]);
+  Clipper::ProcessTriangle(*m_xf, *m_bp, m_VertPointer[0], m_VertPointer[1], m_VertPointer[2]);
 
   m_VertexCounter = 0;
   m_VertWritePointer = m_VertPointer[0];
@@ -102,7 +105,7 @@ void SetupUnit::SetupTriStrip()
     return;
   }
 
-  Clipper::ProcessTriangle(m_VertPointer[0], m_VertPointer[1], m_VertPointer[2]);
+  Clipper::ProcessTriangle(*m_xf, *m_bp, m_VertPointer[0], m_VertPointer[1], m_VertPointer[2]);
 
   m_VertexCounter++;
   m_VertPointer[2 - (m_VertexCounter & 1)] = m_VertPointer[0];
@@ -120,7 +123,7 @@ void SetupUnit::SetupTriFan()
     return;
   }
 
-  Clipper::ProcessTriangle(m_VertPointer[0], m_VertPointer[1], m_VertPointer[2]);
+  Clipper::ProcessTriangle(*m_xf, *m_bp, m_VertPointer[0], m_VertPointer[1], m_VertPointer[2]);
 
   m_VertexCounter++;
   m_VertPointer[1] = m_VertPointer[2];
@@ -138,7 +141,7 @@ void SetupUnit::SetupLine()
     return;
   }
 
-  Clipper::ProcessLine(m_VertPointer[0], m_VertPointer[1]);
+  Clipper::ProcessLine(*m_xf, *m_bp, m_VertPointer[0], m_VertPointer[1]);
 
   m_VertexCounter = 0;
   m_VertWritePointer = m_VertPointer[0];
@@ -155,7 +158,7 @@ void SetupUnit::SetupLineStrip()
 
   m_VertexCounter++;
 
-  Clipper::ProcessLine(m_VertPointer[0], m_VertPointer[1]);
+  Clipper::ProcessLine(*m_xf, *m_bp, m_VertPointer[0], m_VertPointer[1]);
 
   m_VertWritePointer = m_VertPointer[0];
 
@@ -165,5 +168,5 @@ void SetupUnit::SetupLineStrip()
 
 void SetupUnit::SetupPoint()
 {
-  Clipper::ProcessPoint(m_VertPointer[0]);
+  Clipper::ProcessPoint(*m_xf, *m_bp, m_VertPointer[0]);
 }

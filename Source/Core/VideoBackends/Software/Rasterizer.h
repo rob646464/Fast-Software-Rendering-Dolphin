@@ -8,7 +8,10 @@
 #include "Common/CommonTypes.h"
 
 struct BatchState;
+struct BPMemory;
 struct OutputVertexData;
+struct Viewport;
+struct XFMemory;
 
 namespace Rasterizer
 {
@@ -18,15 +21,20 @@ void Shutdown();
 // A batch is started in two steps. On the GPU thread, PrepareBatch captures the current GPU state
 // (and resolves the textures it samples, which reads emulated memory) into state. Then, on the
 // thread that draws the batch (the front end thread, see SWFrontEnd.h, or the GPU thread),
-// BeginPreparedBatch starts the batch with it. All triangles drawn between BeginPreparedBatch and
-// EndBatch share that state. Rasterization may happen on other threads.
+// BeginPreparedBatch starts the batch with it and with the XF viewport it is drawn with. All
+// triangles drawn between BeginPreparedBatch and EndBatch share that state. Rasterization may
+// happen on other threads.
 void PrepareBatch(BatchState& state, bool* snapshot_carry);
-void BeginPreparedBatch(const BatchState& state, bool snapshot_carry);
+void BeginPreparedBatch(const BatchState& state, bool snapshot_carry, const Viewport& viewport);
 void EndBatch();
 
 // The host floating-point control state of the current thread (see BatchState::float_control).
 u64 GetHostFloatControl();
-void SetHostFloatControl(u64 control);
+// Changes it to control, unless that is what the thread last set here. A thread that isn't one of
+// the rasterizer's own calls SyncHostFloatControl first whenever something else may have changed
+// its state since.
+void UseHostFloatControl(u64 control);
+void SyncHostFloatControl();
 
 // Queues clearing the EFB copy source rectangle with the current clear color and depth.
 void QueueClear();
@@ -60,6 +68,10 @@ bool StartChunks(F& func, u32 num_chunks)
 }
 // Waits until the given chunk has run, running unclaimed chunks on this thread meanwhile.
 void WaitForChunk(u32 chunk);
+// The same, for a caller that waits for every chunk in order and has work of its own to do as
+// soon as each one has run: this thread only runs the given chunk itself (if no other thread has
+// claimed it), not later ones, which would keep it from that work.
+void WaitForChunkInOrder(u32 chunk);
 // Waits until every chunk has run.
 void FinishChunks();
 
@@ -76,17 +88,38 @@ void WaitForIdle();
 bool HasUnmergedWork();
 void ScissorChanged();
 
-void UpdateZSlope(const OutputVertexData* v0, const OutputVertexData* v1,
+// For the thread drawing the batch; bp (and xf below) is the state the batch is drawn with.
+void UpdateZSlope(const BPMemory& bp, const OutputVertexData* v0, const OutputVertexData* v1,
                   const OutputVertexData* v2, s32 x_off, s32 y_off);
-void DrawTriangleFrontFace(const OutputVertexData* v0, const OutputVertexData* v1,
-                           const OutputVertexData* v2);
+void DrawTriangleFrontFace(const BPMemory& bp, const OutputVertexData* v0,
+                           const OutputVertexData* v1, const OutputVertexData* v2);
 
 // Draws the triangles of a triangle list (triangle t has the vertices
 // vertices[indices[3 * t + k] - first_index]), with the same results as passing each one to
 // Clipper::ProcessTriangle, but clipping and setting them up on the helper threads when they're
 // free (see StartChunks). Must be called on the thread drawing the batch.
-void DrawTriangleList(const OutputVertexData* vertices, u32 first_index, const u16* indices,
-                      u32 num_triangles);
+void DrawTriangleList(const XFMemory& xf, const BPMemory& bp, const OutputVertexData* vertices,
+                      u32 first_index, const u16* indices, u32 num_triangles);
+
+// The triangle lists of several batches in a row can also be set up ahead of their turn, each on
+// any thread, and drawn afterwards, in order (see SWFrontEnd.cpp), with the same results as
+// drawing one after the other. A PreparedBatch holds what one of them turned into.
+struct PreparedBatch;
+// For the thread drawing the batches. BeginBatchGroup starts a group (the batches of the
+// previous one are gone then). AddGroupBatch adds the next batch to it, which has the given BP
+// state and XF viewport; it is called with the host floating-point control state of the batch,
+// like BeginPreparedBatch. DrawPreparedBatch then draws them, in the same order, once
+// PrepareTriangleList has returned for each: it does what BeginPreparedBatch, DrawTriangleList
+// and EndBatch do.
+void BeginBatchGroup();
+PreparedBatch& AddGroupBatch(const BPMemory& bp, const Viewport& viewport);
+void DrawPreparedBatch(const PreparedBatch& prepared, const BatchState& state, bool snapshot_carry,
+                       u32 num_indices);
+// For any thread: clips and sets up the triangles of a batch (as for DrawTriangleList) into
+// prepared. It only reads its arguments, and writes nothing else.
+void PrepareTriangleList(PreparedBatch& prepared, const XFMemory& xf, const BPMemory& bp,
+                         const OutputVertexData* vertices, u32 first_index, const u16* indices,
+                         u32 num_triangles);
 
 
 struct RasterBlockPixel

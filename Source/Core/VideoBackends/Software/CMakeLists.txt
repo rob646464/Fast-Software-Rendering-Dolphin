@@ -20,7 +20,6 @@ add_library(videosoftware
   SWTexture.h
   SWFrontEnd.cpp
   SWFrontEnd.h
-  SWGpuState.h
   SWVertexLoader.cpp
   SWVertexLoader.h
   Tev.cpp

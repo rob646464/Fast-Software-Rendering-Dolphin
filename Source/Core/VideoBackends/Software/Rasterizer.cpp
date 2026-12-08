@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <memory>
 #include <mutex>
 #include <thread>
@@ -50,7 +51,6 @@
 #include "VideoBackends/Software/SWBoundingBox.h"
 #include "VideoBackends/Software/SWEfbInterface.h"
 #include "VideoBackends/Software/SWFrontEnd.h"
-#include "VideoBackends/Software/SWGpuState.h"
 #include "VideoBackends/Software/Tev.h"
 #include "VideoBackends/Software/TextureSampler.h"
 #include "VideoCommon/BPFunctions.h"
@@ -61,14 +61,7 @@
 #include "VideoCommon/VideoCommon.h"
 #include "VideoCommon/XFMemory.h"
 
-namespace SWGpuState
-{
-const XFMemory* g_xf = &xfmem;
-const BPMemory* g_bp = &bpmem;
-}  // namespace SWGpuState
 
-using SWGpuState::BP;
-using SWGpuState::XF;
 
 namespace Rasterizer
 {
@@ -466,6 +459,7 @@ public:
   // Returns false (and starts nothing) while another thread is using the helpers.
   bool StartChunks(ChunkFunc func, const void* context, u32 num_chunks);
   void WaitForChunk(u32 chunk);
+  void WaitForChunkInOrder(u32 chunk);
   void FinishChunks();
   // For a thread other than the one using the helpers: runs chunks of the current set that no
   // helper has claimed yet. Returns whether it ran any.
@@ -507,6 +501,9 @@ void ChunkHelperPool::Start(int num_helpers)
   m_quit.store(false);
   m_gen.store(0);
   m_claim.store(0);
+  // Generations count from 1 again: stamps from an earlier session must not match them.
+  for (u32 i = 0; i < m_done_capacity; i++)
+    m_done[i].store(0, std::memory_order_relaxed);
   for (int i = 0; i < num_helpers; i++)
     m_threads.emplace_back(&ChunkHelperPool::HelperMain, this);
 }
@@ -576,6 +573,25 @@ void ChunkHelperPool::WaitForChunk(u32 chunk)
   {
     if (!RunNextChunk(gen))
       SpinPause();
+  }
+}
+
+void ChunkHelperPool::WaitForChunkInOrder(u32 chunk)
+{
+  const u32 gen = m_gen.load(std::memory_order_relaxed);
+  while (m_done[chunk].load(std::memory_order_acquire) != gen)
+  {
+    // Chunks are claimed in order, and the ones before this one have run, so if the next one to
+    // claim isn't this one, another thread is running it.
+    u64 claim = (u64(gen) << 32) | chunk;
+    if (m_claim.load(std::memory_order_relaxed) == claim &&
+        m_claim.compare_exchange_strong(claim, claim + 1, std::memory_order_acq_rel))
+    {
+      m_func(m_context, chunk);
+      m_done[chunk].store(gen, std::memory_order_release);
+      return;
+    }
+    SpinPause();
   }
 }
 
@@ -1245,6 +1261,11 @@ void WaitForChunk(u32 chunk)
   s_chunk_helpers.WaitForChunk(chunk);
 }
 
+void WaitForChunkInOrder(u32 chunk)
+{
+  s_chunk_helpers.WaitForChunkInOrder(chunk);
+}
+
 void FinishChunks()
 {
   s_chunk_helpers.FinishChunks();
@@ -1283,9 +1304,14 @@ u64 GetHostFloatControl()
   return GetFloatControl();
 }
 
-void SetHostFloatControl(u64 control)
+void UseHostFloatControl(u64 control)
 {
-  SetFloatControl(control);
+  UseFloatControl(control);
+}
+
+void SyncHostFloatControl()
+{
+  t_float_control = GetFloatControl();
 }
 
 // Whether, with the given GPU state, a pixel may read Tev or raster block state that it didn't set
@@ -1454,17 +1480,17 @@ void PrepareBatch(BatchState& state, bool* snapshot_carry)
 }
 
 // The scissor rectangles depend on BP and XF registers, which can't change during a batch.
-static void UpdateScissors(const BPMemory& bp)
+// Returns whether they were computed anew.
+static bool UpdateScissors(const BPMemory& bp, const Viewport& viewport)
 {
   static bool s_valid = false;
   static u32 s_tl, s_br, s_offset;
   static Viewport s_viewport;
-  const Viewport& viewport = XF().viewport;
   if (s_valid && s_tl == bp.scissorTL.hex && s_br == bp.scissorBR.hex &&
       s_offset == bp.scissorOffset.hex &&
       std::memcmp(&s_viewport, &viewport, sizeof(Viewport)) == 0)
   {
-    return;
+    return false;
   }
   s_valid = true;
   s_tl = bp.scissorTL.hex;
@@ -1474,14 +1500,14 @@ static void UpdateScissors(const BPMemory& bp)
   auto scissor_result =
       BPFunctions::ComputeScissorRects(bp.scissorTL, bp.scissorBR, bp.scissorOffset, viewport);
   scissors = std::move(scissor_result.rectangles);
+  return true;
 }
 
-void BeginPreparedBatch(const BatchState& prepared, bool snapshot_carry)
+void BeginPreparedBatch(const BatchState& prepared, bool snapshot_carry, const Viewport& viewport)
 {
   BatchState& state = s_pool.AllocateBatch();
   std::memcpy(static_cast<void*>(&state), &prepared, sizeof(BatchState));
-  SWGpuState::g_bp = &state.bp;
-  UpdateScissors(state.bp);
+  UpdateScissors(state.bp, viewport);
   s_pool.SubmitBatch(snapshot_carry);
 }
 
@@ -2172,10 +2198,10 @@ static Slope ComputeZSlope(const OutputVertexData* v0, const OutputVertexData* v
   return Slope(v0->screenPosition.z, v1->screenPosition.z, v2->screenPosition.z, ctx);
 }
 
-void UpdateZSlope(const OutputVertexData* v0, const OutputVertexData* v1,
+void UpdateZSlope(const BPMemory& bp, const OutputVertexData* v0, const OutputVertexData* v1,
                   const OutputVertexData* v2, s32 x_off, s32 y_off)
 {
-  if (!BP().genMode.zfreeze)
+  if (!bp.genMode.zfreeze)
     ZSlope = ComputeZSlope(v0, v1, v2, x_off, y_off);
 }
 
@@ -2228,9 +2254,10 @@ static bool ComputeTriangleEdges(const OutputVertexData* v0, const OutputVertexD
   return e.minx < e.maxx && e.miny < e.maxy;
 }
 
-static void FillTriangleJob(TriangleJob& job, const TriangleEdges& e, const OutputVertexData* v0,
-                            const OutputVertexData* v1, const OutputVertexData* v2,
-                            const BPFunctions::ScissorRect& scissor, const Slope& zslope)
+static void FillTriangleJob(TriangleJob& job, const BPMemory& bp, const TriangleEdges& e,
+                            const OutputVertexData* v0, const OutputVertexData* v1,
+                            const OutputVertexData* v2, const BPFunctions::ScissorRect& scissor,
+                            const Slope& zslope)
 {
   const s32 X1 = e.X1, X2 = e.X2, X3 = e.X3;
   const s32 Y1 = e.Y1, Y2 = e.Y2, Y3 = e.Y3;
@@ -2276,7 +2303,7 @@ static void FillTriangleJob(TriangleJob& job, const TriangleEdges& e, const Outp
                 1.0f / v2->projectedPosition.w};
   job.WSlope = Slope(w[0], w[1], w[2], ctx);
 
-  for (unsigned int i = 0; i < BP().genMode.numcolchans; i++)
+  for (unsigned int i = 0; i < bp.genMode.numcolchans; i++)
   {
     for (int comp = 0; comp < 4; comp++)
     {
@@ -2285,7 +2312,7 @@ static void FillTriangleJob(TriangleJob& job, const TriangleEdges& e, const Outp
     }
   }
 
-  for (unsigned int i = 0; i < BP().genMode.numtexgens; i++)
+  for (unsigned int i = 0; i < bp.genMode.numtexgens; i++)
   {
     job.TexSlopes[i][0] =
         Slope(v0->texCoords[i].x * w[0], v1->texCoords[i].x * w[1], v2->texCoords[i].x * w[2], ctx);
@@ -2313,19 +2340,20 @@ static void FillTriangleJob(TriangleJob& job, const TriangleEdges& e, const Outp
   job.C3 = C3;
 }
 
-static void SetupTriangle(const OutputVertexData* v0, const OutputVertexData* v1,
-                          const OutputVertexData* v2, const BPFunctions::ScissorRect& scissor)
+static void SetupTriangle(const BPMemory& bp, const OutputVertexData* v0,
+                          const OutputVertexData* v1, const OutputVertexData* v2,
+                          const BPFunctions::ScissorRect& scissor)
 {
   // The zslope should be updated now, even if the triangle is rejected by the scissor test, as
   // zfreeze depends on it
-  UpdateZSlope(v0, v1, v2, scissor.x_off, scissor.y_off);
+  UpdateZSlope(bp, v0, v1, v2, scissor.x_off, scissor.y_off);
 
   TriangleEdges edges;
   if (!ComputeTriangleEdges(v0, v1, v2, scissor, edges))
     return;
 
   TriangleJob& job = s_pool.AllocateJob();
-  FillTriangleJob(job, edges, v0, v1, v2, scissor, ZSlope);
+  FillTriangleJob(job, bp, edges, v0, v1, v2, scissor, ZSlope);
   s_pool.PublishJob();
 }
 
@@ -2491,13 +2519,13 @@ static void RasterizeTriangle(RasterContext& context, int thread_index, int num_
   }
 }
 
-void DrawTriangleFrontFace(const OutputVertexData* v0, const OutputVertexData* v1,
-                           const OutputVertexData* v2)
+void DrawTriangleFrontFace(const BPMemory& bp, const OutputVertexData* v0,
+                           const OutputVertexData* v1, const OutputVertexData* v2)
 {
   INCSTAT(g_stats.this_frame.num_triangles_drawn);
 
   for (const auto& scissor : scissors)
-    SetupTriangle(v0, v1, v2, scissor);
+    SetupTriangle(bp, v0, v1, v2, scissor);
 }
 
 namespace
@@ -2519,12 +2547,16 @@ struct PreparedChunk
 };
 
 // Does what ProcessTriangle -> DrawTriangleFrontFace -> SetupTriangle do, but records the jobs
-// and the changes to global state instead.
+// and the changes to global state instead. It reads no global state: bp and scissor_rects are
+// those of the batch, and frozen_zslope is the slope its triangles get if zfreeze is on.
 class PreparingSink final : public Clipper::TriangleSink
 {
 public:
-  PreparingSink(PreparedChunk& out, const Slope& frozen_zslope, bool zfreeze)
-      : m_out(out), m_frozen_zslope(frozen_zslope), m_zfreeze(zfreeze)
+  PreparingSink(PreparedChunk& out, const BPMemory& bp,
+                const std::vector<BPFunctions::ScissorRect>& scissor_rects,
+                const Slope& frozen_zslope)
+      : m_out(out), m_bp(bp), m_scissors(scissor_rects), m_frozen_zslope(frozen_zslope),
+        m_zfreeze(bp.genMode.zfreeze)
   {
   }
 
@@ -2534,7 +2566,7 @@ public:
               const OutputVertexData* v2) override
   {
     m_out.culled++;
-    SetZSlope(v0, v1, v2, BP().scissorOffset.x * 2, BP().scissorOffset.y * 2);
+    SetZSlope(v0, v1, v2, m_bp.scissorOffset.x * 2, m_bp.scissorOffset.y * 2);
   }
 
   void Clipped() override { m_out.clipped++; }
@@ -2543,7 +2575,7 @@ public:
             const OutputVertexData* v2) override
   {
     m_out.drawn++;
-    for (const auto& scissor : scissors)
+    for (const auto& scissor : m_scissors)
     {
       SetZSlope(v0, v1, v2, scissor.x_off, scissor.y_off);
       TriangleEdges edges;
@@ -2551,7 +2583,7 @@ public:
         continue;
       if (m_out.num_jobs == m_out.jobs.size())
         m_out.jobs.emplace_back();
-      FillTriangleJob(m_out.jobs[m_out.num_jobs++], edges, v0, v1, v2, scissor,
+      FillTriangleJob(m_out.jobs[m_out.num_jobs++], m_bp, edges, v0, v1, v2, scissor,
                       m_zfreeze ? m_frozen_zslope : m_out.zslope);
     }
   }
@@ -2567,50 +2599,61 @@ private:
   }
 
   PreparedChunk& m_out;
+  const BPMemory& m_bp;
+  const std::vector<BPFunctions::ScissorRect>& m_scissors;
   const Slope& m_frozen_zslope;
   bool m_zfreeze;
 };
 
 std::vector<PreparedChunk> s_prepared_chunks;
 thread_local std::unique_ptr<Clipper::ClipContext, Clipper::ClipContextDeleter> t_clip_context;
+
+// Clips and sets up triangles first to last - 1 of a triangle list (see DrawTriangleList) into
+// out. Other than out, it only writes to memory of the calling thread.
+void PrepareTriangles(PreparedChunk& out, const XFMemory& xf, const BPMemory& bp,
+                      const std::vector<BPFunctions::ScissorRect>& scissor_rects,
+                      const Slope& frozen_zslope, const OutputVertexData* vertices,
+                      u32 first_index, const u16* indices, u32 first, u32 last)
+{
+  if (!t_clip_context)
+    t_clip_context = Clipper::CreateContext();
+  out.num_jobs = 0;
+  out.rejected = out.culled = out.clipped = out.drawn = 0;
+  out.has_zslope = false;
+  PreparingSink sink(out, bp, scissor_rects, frozen_zslope);
+
+  for (u32 t = first; t < last; t++)
+  {
+    // Each triangle gets its own copies of its vertices, which clipping modifies.
+    OutputVertexData v[3];
+    for (int k = 0; k < 3; k++)
+    {
+      std::memcpy(static_cast<void*>(&v[k]), &vertices[indices[3 * t + k] - first_index],
+                  sizeof(OutputVertexData));
+    }
+    Clipper::ProcessTriangle(*t_clip_context, sink, xf, bp, &v[0], &v[1], &v[2]);
+  }
+}
 }  // namespace
 
-void DrawTriangleList(const OutputVertexData* vertices, u32 first_index, const u16* indices,
-                      u32 num_triangles)
+void DrawTriangleList(const XFMemory& xf, const BPMemory& bp, const OutputVertexData* vertices,
+                      u32 first_index, const u16* indices, u32 num_triangles)
 {
   constexpr u32 TRIANGLES_PER_CHUNK = 16;
   const u32 num_chunks = (num_triangles + TRIANGLES_PER_CHUNK - 1) / TRIANGLES_PER_CHUNK;
   if (s_prepared_chunks.size() < num_chunks)
     s_prepared_chunks.resize(num_chunks);
 
-  // Nothing changes zfreeze, the scissors or bpmem/xfmem until this returns, and ZSlope is only
-  // written below (and only when zfreeze is off, in which case the helpers don't read it).
-  const bool zfreeze = BP().genMode.zfreeze;
+  // Nothing changes the scissors, bp or xf until this returns, and ZSlope is only written below
+  // (and only when zfreeze is off, in which case the helpers don't read it).
   const Slope frozen_zslope = ZSlope;
-  const size_t job_size = JobSize(BP().genMode.numtexgens);
+  const size_t job_size = JobSize(bp.genMode.numtexgens);
 
   const auto prepare_chunk = [&](u32 chunk) {
-    if (!t_clip_context)
-      t_clip_context = Clipper::CreateContext();
-    PreparedChunk& out = s_prepared_chunks[chunk];
-    out.num_jobs = 0;
-    out.rejected = out.culled = out.clipped = out.drawn = 0;
-    out.has_zslope = false;
-    PreparingSink sink(out, frozen_zslope, zfreeze);
-
     const u32 first = chunk * TRIANGLES_PER_CHUNK;
     const u32 last = std::min(first + TRIANGLES_PER_CHUNK, num_triangles);
-    for (u32 t = first; t < last; t++)
-    {
-      // Each triangle gets its own copies of its vertices, which clipping modifies.
-      OutputVertexData v[3];
-      for (int k = 0; k < 3; k++)
-      {
-        std::memcpy(static_cast<void*>(&v[k]), &vertices[indices[3 * t + k] - first_index],
-                    sizeof(OutputVertexData));
-      }
-      Clipper::ProcessTriangle(*t_clip_context, sink, &v[0], &v[1], &v[2]);
-    }
+    PrepareTriangles(s_prepared_chunks[chunk], xf, bp, scissors, frozen_zslope, vertices,
+                     first_index, indices, first, last);
   };
   const bool on_helpers = StartChunks(prepare_chunk, num_chunks);
 
@@ -2641,5 +2684,89 @@ void DrawTriangleList(const OutputVertexData* vertices, u32 first_index, const u
 
   if (on_helpers)
     FinishChunks();
+}
+
+struct PreparedBatch
+{
+  PreparedChunk out;
+  // The scissor rectangles of the batch (see AddGroupBatch).
+  const std::vector<BPFunctions::ScissorRect>* scissor_rects = nullptr;
+};
+
+namespace
+{
+// The batches of the current group and the sets of scissor rectangles they use. (Deques, since
+// their elements stay where they are when one is added.)
+std::deque<PreparedBatch> s_group_batches;
+u32 s_group_size = 0;
+std::deque<std::vector<BPFunctions::ScissorRect>> s_group_scissors;
+u32 s_group_scissors_used = 0;
+// What triangles are set up with ahead of their turn if zfreeze is on (see DrawPreparedBatch).
+const Slope s_unset_zslope;
+}  // namespace
+
+void BeginBatchGroup()
+{
+  s_group_size = 0;
+  s_group_scissors_used = 0;
+}
+
+PreparedBatch& AddGroupBatch(const BPMemory& bp, const Viewport& viewport)
+{
+  // The rectangles are computed just as BeginPreparedBatch would (this is called for the same
+  // batches, in the same order, with the same floating-point control state), but the batch gets
+  // a copy, since those of later batches replace them before it is set up.
+  if (UpdateScissors(bp, viewport) || s_group_scissors_used == 0)
+  {
+    if (s_group_scissors_used == s_group_scissors.size())
+      s_group_scissors.emplace_back();
+    s_group_scissors[s_group_scissors_used++] = scissors;
+  }
+  if (s_group_size == s_group_batches.size())
+    s_group_batches.emplace_back();
+  PreparedBatch& batch = s_group_batches[s_group_size++];
+  batch.scissor_rects = &s_group_scissors[s_group_scissors_used - 1];
+  return batch;
+}
+
+void PrepareTriangleList(PreparedBatch& prepared, const XFMemory& xf, const BPMemory& bp,
+                         const OutputVertexData* vertices, u32 first_index, const u16* indices,
+                         u32 num_triangles)
+{
+  PrepareTriangles(prepared.out, xf, bp, *prepared.scissor_rects, s_unset_zslope, vertices,
+                   first_index, indices, 0, num_triangles);
+}
+
+void DrawPreparedBatch(const PreparedBatch& prepared, const BatchState& prepared_state,
+                       bool snapshot_carry, u32 num_indices)
+{
+  BatchState& state = s_pool.AllocateBatch();
+  std::memcpy(static_cast<void*>(&state), &prepared_state, sizeof(BatchState));
+  s_pool.SubmitBatch(snapshot_carry);
+
+  const PreparedChunk& out = prepared.out;
+  ADDSTAT(g_stats.this_frame.num_vertices_loaded, num_indices);
+  ADDSTAT(g_stats.this_frame.num_triangles_in, num_indices / 3);
+  ADDSTAT(g_stats.this_frame.num_triangles_rejected, out.rejected);
+  ADDSTAT(g_stats.this_frame.num_triangles_culled, out.culled);
+  ADDSTAT(g_stats.this_frame.num_triangles_clipped, out.clipped);
+  ADDSTAT(g_stats.this_frame.num_triangles_drawn, out.drawn);
+
+  // With zfreeze, every triangle of the batch gets the slope that the batches before it left
+  // (which wasn't known when it was set up); otherwise, the batch leaves its own last one.
+  const bool zfreeze = state.bp.genMode.zfreeze;
+  const size_t job_size = JobSize(state.bp.genMode.numtexgens);
+  for (u32 i = 0; i < out.num_jobs; i++)
+  {
+    TriangleJob& job = s_pool.AllocateJob();
+    std::memcpy(static_cast<void*>(&job), &out.jobs[i], job_size);
+    if (zfreeze)
+      job.ZSlope = ZSlope;
+    s_pool.PublishJob();
+  }
+  if (out.has_zslope)
+    ZSlope = out.zslope;
+
+  s_pool.EndBatch();
 }
 }  // namespace Rasterizer

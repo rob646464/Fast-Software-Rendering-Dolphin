@@ -3,11 +3,15 @@
 
 #include "VideoBackends/Software/SWFrontEnd.h"
 
+#include <algorithm>
 #include <atomic>
+#include <cstddef>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <new>
 #include <thread>
+#include <vector>
 
 #if defined(_M_X86_64)
 #include <immintrin.h>
@@ -17,7 +21,6 @@
 #include "Common/Thread.h"
 
 #include "VideoBackends/Software/Rasterizer.h"
-#include "VideoBackends/Software/SWGpuState.h"
 #include "VideoCommon/XFMemory.h"
 
 namespace SWFrontEnd
@@ -62,6 +65,7 @@ inline void Pause()
 }
 
 DrawFunc s_draw = nullptr;
+PrepareFunc s_prepare = nullptr;
 bool s_threaded = false;
 std::thread s_thread;
 u8* s_ring = nullptr;
@@ -140,11 +144,259 @@ void OnXFWrite(u32 address, u32 count)
   Commit(size);
 }
 
+// Processes the record at the given position on the front end thread, whose floating-point
+// control state is changed to that of the batch (see Rasterizer::UseHostFloatControl).
+// Returns the size of the record.
+u32 ProcessRecord(u64 read, bool* quit)
+{
+  const u8* record = s_ring + read % RING_SIZE;
+  const RecordHeader& header = *reinterpret_cast<const RecordHeader*>(record);
+  switch (header.type)
+  {
+  case RecordType::Draw:
+  {
+    const DrawInfo& info = *reinterpret_cast<const DrawInfo*>(record + HEADER_SIZE);
+    const u8* vertices = record + HEADER_SIZE + DRAW_INFO_SIZE;
+    const u16* indices = reinterpret_cast<const u16*>(vertices + RoundUp(info.vertex_bytes));
+    Rasterizer::UseHostFloatControl(info.float_control);
+    s_draw(info, s_xf_copy, vertices, indices);
+    break;
+  }
+  case RecordType::XFWrite:
+  {
+    const u32* body = reinterpret_cast<const u32*>(record + HEADER_SIZE);
+    std::memcpy(reinterpret_cast<u32*>(&s_xf_copy) + body[0], body + 2, body[1] * sizeof(u32));
+    break;
+  }
+  case RecordType::Wrap:
+    break;
+  case RecordType::Quit:
+    *quit = true;
+    break;
+  }
+  return header.size;
+}
+
+// Groups: runs of queued batches that are set up at the same time, on several threads, and drawn
+// in order by the front end thread (see SWFrontEnd.h). Only batches of triangles take
+// part, and only up to a size: bigger ones are split up between the helper threads on their own
+// (see SWVertexLoader::DrawParallel).
+constexpr u32 MAX_GROUP_BATCHES = 32;
+constexpr u32 MAX_GROUP_INDICES = 768;
+// A run of fewer batches than this is drawn the usual way.
+constexpr u32 MIN_GROUP_BATCHES = 2;
+
+// The XF words that transforming and clipping a batch may read: everything up to the lights (a
+// matrix index from a vertex reaches up to word 255 * 4 + 11), and the registers.
+constexpr u32 XF_MEMORY_WORDS = 0x680;
+constexpr u32 XF_NUM_REGISTERS = XFMEM_REGISTERS_END - XFMEM_REGISTERS_START;
+static_assert(offsetof(XFMemory, lights) + sizeof(XFMemory::lights) ==
+              XF_MEMORY_WORDS * sizeof(u32));
+static_assert(offsetof(XFMemory, error) == XFMEM_REGISTERS_START * sizeof(u32));
+static_assert(offsetof(XFMemory, viewport) == XFMEM_SETVIEWPORT * sizeof(u32));
+static_assert(offsetof(XFMemory, numTexGen) == XFMEM_SETNUMTEXGENS * sizeof(u32));
+
+struct GroupBatch
+{
+  const DrawInfo* info;
+  const u8* vertices;
+  const u16* indices;
+  // How many of the group's XF writes come before the batch.
+  u32 num_writes;
+  // The XF viewport as of the batch.
+  Viewport viewport;
+  Rasterizer::PreparedBatch* prepared;
+};
+
+// The current group. Written by the front end thread, between groups; the threads that
+// set up its batches read it.
+std::vector<GroupBatch> s_group_batches;
+// The bodies of the XFWrite records in the group, in order.
+std::vector<const u32*> s_group_writes;
+// Changes with every group, and never has the same value twice.
+u64 s_group_seq = 0;
+// The XF registers as of the record that is being looked at for a group.
+u32 s_scan_registers[XF_NUM_REGISTERS];
+// No group starts at a record before this position: the last look found none there.
+u64 s_no_group_before = 0;
+
+// While a group is set up, s_xf_copy stays as it was before the group. Each thread that sets up
+// batches has an XF state of its own instead: it starts from s_xf_copy in every group, and gets
+// the XF writes that come before each batch the thread sets up (which it takes in the order of
+// the queue, so the writes only ever continue).
+struct ThreadXFState
+{
+  std::unique_ptr<XFMemory> xf;
+  u64 group_seq = 0;
+  u32 num_writes = 0;
+};
+thread_local ThreadXFState t_xf_state;
+
+inline void ApplyXFWrite(XFMemory& xf, const u32* body)
+{
+  std::memcpy(reinterpret_cast<u32*>(&xf) + body[0], body + 2, body[1] * sizeof(u32));
+}
+
+// The part of an XF write that is to registers.
+inline void ApplyXFWriteToRegisters(u32* registers, const u32* body)
+{
+  const u32 first = std::max<u32>(body[0], XFMEM_REGISTERS_START);
+  const u32 last = std::min<u32>(body[0] + body[1], XFMEM_REGISTERS_END);
+  if (first < last)
+  {
+    std::memcpy(registers + (first - XFMEM_REGISTERS_START), body + 2 + (first - body[0]),
+                (last - first) * sizeof(u32));
+  }
+}
+
+// Whether a batch can be set up ahead of its turn (SWVertexLoader::PrepareBatch), going by the
+// XF registers as of the batch.
+bool CanSetUpAhead(const DrawInfo& info, const u32* registers)
+{
+  // More than 8 texgens or 2 color channels (which no game should ask for) read and write past
+  // the end of arrays: those batches are left to the code that has always drawn them.
+  return info.primitive == OpcodeDecoder::Primitive::GX_DRAW_TRIANGLES &&
+         info.num_indices <= MAX_GROUP_INDICES && info.batch.bp.genMode.numtexgens <= 8 &&
+         info.batch.bp.genMode.numcolchans <= 2 &&
+         (registers[XFMEM_SETNUMTEXGENS - XFMEM_REGISTERS_START] & 0xf) <= 8;
+}
+
+// Sets up a batch of the current group (on any thread).
+void PrepareGroupBatch(const void*, u32 index)
+{
+  const GroupBatch& batch = s_group_batches[index];
+  Rasterizer::UseHostFloatControl(batch.info->float_control);
+  // s_xf_copy doesn't change while the group is set up, so batches before the first XF write
+  // of the group use it as it is.
+  if (batch.num_writes == 0)
+  {
+    s_prepare(*batch.info, s_xf_copy, batch.vertices, batch.indices, *batch.prepared);
+    return;
+  }
+
+  ThreadXFState& state = t_xf_state;
+  if (!state.xf)
+    state.xf = std::make_unique<XFMemory>();
+  if (state.group_seq != s_group_seq)
+  {
+    std::memcpy(static_cast<void*>(state.xf.get()), &s_xf_copy, XF_MEMORY_WORDS * sizeof(u32));
+    std::memcpy(reinterpret_cast<u32*>(state.xf.get()) + XFMEM_REGISTERS_START,
+                reinterpret_cast<const u32*>(&s_xf_copy) + XFMEM_REGISTERS_START,
+                XF_NUM_REGISTERS * sizeof(u32));
+    state.group_seq = s_group_seq;
+    state.num_writes = 0;
+  }
+  ASSERT(state.num_writes <= batch.num_writes);
+  for (; state.num_writes < batch.num_writes; state.num_writes++)
+    ApplyXFWrite(*state.xf, s_group_writes[state.num_writes]);
+
+  s_prepare(*batch.info, *state.xf, batch.vertices, batch.indices, *batch.prepared);
+}
+
+// For the front end thread: if the records at read (records up to write are queued)
+// start with a run of batches that can be set up ahead of their turn, with XF writes in between,
+// processes them as a group and returns the position after it. Otherwise, returns read.
+u64 ProcessGroup(u64 read, u64 write)
+{
+  if (read < s_no_group_before)
+    return read;
+  std::memcpy(s_scan_registers, reinterpret_cast<const u32*>(&s_xf_copy) + XFMEM_REGISTERS_START,
+              sizeof(s_scan_registers));
+  s_group_writes.clear();
+  u32 num_batches = 0;
+  u64 end = read;
+  u64 pos = read;
+  while (pos != write && num_batches < MAX_GROUP_BATCHES)
+  {
+    const u8* record = s_ring + pos % RING_SIZE;
+    const RecordHeader& header = *reinterpret_cast<const RecordHeader*>(record);
+    if (header.type == RecordType::XFWrite)
+    {
+      const u32* body = reinterpret_cast<const u32*>(record + HEADER_SIZE);
+      s_group_writes.push_back(body);
+      ApplyXFWriteToRegisters(s_scan_registers, body);
+    }
+    else if (header.type == RecordType::Draw)
+    {
+      const DrawInfo& info = *reinterpret_cast<const DrawInfo*>(record + HEADER_SIZE);
+      if (!CanSetUpAhead(info, s_scan_registers))
+        break;
+      GroupBatch& batch = s_group_batches[num_batches++];
+      batch.info = &info;
+      batch.vertices = record + HEADER_SIZE + DRAW_INFO_SIZE;
+      batch.indices = reinterpret_cast<const u16*>(batch.vertices + RoundUp(info.vertex_bytes));
+      batch.num_writes = static_cast<u32>(s_group_writes.size());
+      std::memcpy(&batch.viewport, &s_scan_registers[XFMEM_SETVIEWPORT - XFMEM_REGISTERS_START],
+                  sizeof(Viewport));
+      end = pos + header.size;
+    }
+    else if (header.type != RecordType::Wrap)
+    {
+      break;
+    }
+    pos += header.size;
+  }
+  // (The records after the last batch aren't part of the group.)
+  if (num_batches < MIN_GROUP_BATCHES)
+  {
+    // Looking again from a record in between would find even less.
+    s_no_group_before = pos;
+    return read;
+  }
+
+  // The scissor rectangles of each batch, in the order of the queue (see
+  // Rasterizer::AddGroupBatch).
+  s_group_seq++;
+  Rasterizer::BeginBatchGroup();
+  for (u32 i = 0; i < num_batches; i++)
+  {
+    GroupBatch& batch = s_group_batches[i];
+    Rasterizer::UseHostFloatControl(batch.info->float_control);
+    batch.prepared = &Rasterizer::AddGroupBatch(batch.info->batch.bp, batch.viewport);
+  }
+
+  // Set the batches up on the helper threads, and draw them in order as they get done. This
+  // thread only sets up the batch it is waiting for, if no helper has got to it: drawing is
+  // what the other threads can't do. (If another thread is using the helpers, this thread sets
+  // them all up.)
+  const bool on_helpers = Rasterizer::StartChunks(PrepareGroupBatch, nullptr, num_batches);
+  for (u32 i = 0; i < num_batches; i++)
+  {
+    if (on_helpers)
+      Rasterizer::WaitForChunkInOrder(i);
+    else
+      PrepareGroupBatch(nullptr, i);
+    const DrawInfo& info = *s_group_batches[i].info;
+    Rasterizer::UseHostFloatControl(info.float_control);
+    Rasterizer::DrawPreparedBatch(*s_group_batches[i].prepared, info.batch, info.snapshot_carry,
+                                  info.num_indices);
+  }
+  if (on_helpers)
+    Rasterizer::FinishChunks();
+
+  // Nothing reads s_xf_copy as the state before the group any more: bring it up to the last
+  // batch of the group.
+  const u32 num_writes = s_group_batches[num_batches - 1].num_writes;
+  for (u32 i = 0; i < num_writes; i++)
+    ApplyXFWrite(s_xf_copy, s_group_writes[i]);
+  return end;
+}
+
+// Processes the record at read, or the group of records that starts there. Returns the position
+// after what it processed.
+u64 ProcessRecords(u64 read, u64 write, bool* quit)
+{
+  const u64 end = ProcessGroup(read, write);
+  if (end != read)
+    return end;
+  return read + ProcessRecord(read, quit);
+}
+
 void ThreadMain()
 {
   Common::SetCurrentThreadName("SW Front End");
+  Rasterizer::SyncHostFloatControl();
   u64 read = s_read.load(std::memory_order_relaxed);
-  u64 float_control = ~u64(0);
   while (true)
   {
     u64 write = s_write.load(std::memory_order_acquire);
@@ -163,48 +415,22 @@ void ThreadMain()
       write = s_write.load(std::memory_order_acquire);
     }
 
+    bool quit = false;
     while (read != write)
     {
-      const u8* record = s_ring + read % RING_SIZE;
-      const RecordHeader& header = *reinterpret_cast<const RecordHeader*>(record);
-      switch (header.type)
-      {
-      case RecordType::Draw:
-      {
-        const DrawInfo& info = *reinterpret_cast<const DrawInfo*>(record + HEADER_SIZE);
-        const u8* vertices = record + HEADER_SIZE + DRAW_INFO_SIZE;
-        const u16* indices = reinterpret_cast<const u16*>(vertices + RoundUp(info.vertex_bytes));
-        if (info.float_control != float_control)
-        {
-          Rasterizer::SetHostFloatControl(info.float_control);
-          float_control = info.float_control;
-        }
-        s_draw(info, vertices, indices);
-        break;
-      }
-      case RecordType::XFWrite:
-      {
-        const u32* body = reinterpret_cast<const u32*>(record + HEADER_SIZE);
-        std::memcpy(reinterpret_cast<u32*>(&s_xf_copy) + body[0], body + 2,
-                    body[1] * sizeof(u32));
-        break;
-      }
-      case RecordType::Wrap:
-        break;
-      case RecordType::Quit:
-        s_read.store(read + header.size, std::memory_order_release);
-        return;
-      }
-      read += header.size;
+      read = ProcessRecords(read, write, &quit);
       s_read.store(read, std::memory_order_release);
+      if (quit)
+        return;
     }
   }
 }
 }  // namespace
 
-void Init(DrawFunc draw)
+void Init(DrawFunc draw, PrepareFunc prepare)
 {
   s_draw = draw;
+  s_prepare = prepare;
   const char* env = std::getenv("DOLPHIN_SW_FRONTEND");
   s_threaded = Rasterizer::HasChunkHelpers() && !(env && env[0] == '0');
   if (!s_threaded)
@@ -216,7 +442,8 @@ void Init(DrawFunc draw)
   s_read.store(0);
   s_sleeping.store(0);
   std::memcpy(static_cast<void*>(&s_xf_copy), &xfmem, sizeof(XFMemory));
-  SWGpuState::g_xf = &s_xf_copy;
+  s_group_batches.resize(MAX_GROUP_BATCHES);
+  s_no_group_before = 0;
   g_xf_write_callback = OnXFWrite;
   s_thread = std::thread(ThreadMain);
 }
@@ -232,7 +459,6 @@ void Shutdown()
   Commit(static_cast<u32>(HEADER_SIZE));
   s_thread.join();
   g_xf_write_callback = nullptr;
-  SWGpuState::g_xf = &xfmem;
   s_threaded = false;
   ::operator delete(s_ring, std::align_val_t(ALIGN));
   s_ring = nullptr;
@@ -261,7 +487,8 @@ void EndDraw(const u8* vertices, const u16* indices)
 {
   if (s_pending_direct)
   {
-    s_draw(s_direct_info, vertices, indices);
+    // (Everything queued has been drawn, so the copy of the XF state is up to date.)
+    s_draw(s_direct_info, s_threaded ? s_xf_copy : xfmem, vertices, indices);
     return;
   }
   u8* dst = s_pending_record + HEADER_SIZE + DRAW_INFO_SIZE;

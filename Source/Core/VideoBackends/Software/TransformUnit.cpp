@@ -20,11 +20,6 @@
 #include "VideoCommon/BPMemory.h"
 #include "VideoCommon/XFMemory.h"
 
-#include "VideoBackends/Software/SWGpuState.h"
-
-using SWGpuState::BP;
-using SWGpuState::XF;
-
 namespace TransformUnit
 {
 
@@ -83,25 +78,25 @@ static void MultipleVec3Ortho(const Vec3& vec, const Projection::Raw& proj, Vec4
   result.w = 1;
 }
 
-void TransformPosition(const InputVertexData* src, OutputVertexData* dst)
+void TransformPosition(const XFMemory& xf, const InputVertexData* src, OutputVertexData* dst)
 {
-  const float* mat = &XF().posMatrices[src->posMtx * 4];
+  const float* mat = &xf.posMatrices[src->posMtx * 4];
   MultiplyVec3Mat34(src->position, mat, dst->mvPosition);
 
-  if (XF().projection.type == ProjectionType::Perspective)
+  if (xf.projection.type == ProjectionType::Perspective)
   {
-    MultipleVec3Perspective(dst->mvPosition, XF().projection.rawProjection,
+    MultipleVec3Perspective(dst->mvPosition, xf.projection.rawProjection,
                             dst->projectedPosition);
   }
   else
   {
-    MultipleVec3Ortho(dst->mvPosition, XF().projection.rawProjection, dst->projectedPosition);
+    MultipleVec3Ortho(dst->mvPosition, xf.projection.rawProjection, dst->projectedPosition);
   }
 }
 
-void TransformNormal(const InputVertexData* src, OutputVertexData* dst)
+void TransformNormal(const XFMemory& xf, const InputVertexData* src, OutputVertexData* dst)
 {
-  const float* mat = &XF().normalMatrices[(src->posMtx & 31) * 3];
+  const float* mat = &xf.normalMatrices[(src->posMtx & 31) * 3];
 
   MultiplyVec3Mat33(src->normal[0], mat, dst->normal[0]);
   MultiplyVec3Mat33(src->normal[1], mat, dst->normal[1]);
@@ -114,7 +109,7 @@ void TransformNormal(const InputVertexData* src, OutputVertexData* dst)
   dst->normal[0] = dst->normal[0].Normalized();
 }
 
-static void TransformTexCoordRegular(const TexMtxInfo& texinfo, int coordNum,
+static void TransformTexCoordRegular(const XFMemory& xf, const TexMtxInfo& texinfo, int coordNum,
                                      const InputVertexData* srcVertex, OutputVertexData* dstVertex)
 {
   Vec3 src;
@@ -152,7 +147,7 @@ static void TransformTexCoordRegular(const TexMtxInfo& texinfo, int coordNum,
   if (std::isnan(src.z))
     src.z = 1;
 
-  const float* mat = &XF().posMatrices[srcVertex->texMtx[coordNum] * 4];
+  const float* mat = &xf.posMatrices[srcVertex->texMtx[coordNum] * 4];
   Vec3* dst = &dstVertex->texCoords[coordNum];
 
   if (texinfo.projection == TexSize::ST)
@@ -170,13 +165,13 @@ static void TransformTexCoordRegular(const TexMtxInfo& texinfo, int coordNum,
       MultiplyVec3Mat34(src, mat, *dst);
   }
 
-  if (XF().dualTexTrans.enabled)
+  if (xf.dualTexTrans.enabled)
   {
     Vec3 tempCoord;
 
     // normalize
-    const PostMtxInfo& postInfo = XF().postMtxInfo[coordNum];
-    const float* postMat = &XF().postMatrices[postInfo.index * 4];
+    const PostMtxInfo& postInfo = xf.postMtxInfo[coordNum];
+    const float* postMat = &xf.postMatrices[postInfo.index * 4];
 
     if (postInfo.normalize)
       tempCoord = dst->Normalized();
@@ -326,12 +321,12 @@ static void LightAlpha(const LightTerms& terms, const LightPointer* light, const
   }
 }
 
-static const LightPointer* GetLight(int lightNum)
+static const LightPointer* GetLight(const XFMemory& xf, int lightNum)
 {
-  return reinterpret_cast<const LightPointer*>(&XF().lights[lightNum]);
+  return reinterpret_cast<const LightPointer*>(&xf.lights[lightNum]);
 }
 
-void TransformColor(const InputVertexData* src, OutputVertexData* dst)
+void TransformColor(const XFMemory& xf, const InputVertexData* src, OutputVertexData* dst)
 {
   for (u32 chan = 0; chan < NUM_XF_COLOR_CHANNELS; chan++)
   {
@@ -344,11 +339,11 @@ void TransformColor(const InputVertexData* src, OutputVertexData* dst)
     bool shared_terms = false;
 
     // color
-    const LitChannel& colorchan = XF().color[chan];
+    const LitChannel& colorchan = xf.color[chan];
     if (colorchan.matsource == MatSource::Vertex)
       matcolor = src->color[chan];
     else
-      std::memcpy(matcolor.data(), &XF().matColor[chan], sizeof(u32));
+      std::memcpy(matcolor.data(), &xf.matColor[chan], sizeof(u32));
 
     if (colorchan.enablelighting)
     {
@@ -361,7 +356,7 @@ void TransformColor(const InputVertexData* src, OutputVertexData* dst)
       }
       else
       {
-        const u8* ambColor = reinterpret_cast<const u8*>(&XF().ambColor[chan]);
+        const u8* ambColor = reinterpret_cast<const u8*>(&xf.ambColor[chan]);
         lightCol.x = ambColor[1];
         lightCol.y = ambColor[2];
         lightCol.z = ambColor[3];
@@ -370,17 +365,18 @@ void TransformColor(const InputVertexData* src, OutputVertexData* dst)
       const u8 mask = colorchan.GetFullLightMask();
       // The alpha channel's lights use the same terms when its functions are the same; they are
       // computed once here (see below).
-      shared_terms = XF().alpha[chan].enablelighting &&
-                     XF().alpha[chan].attnfunc == colorchan.attnfunc &&
-                     XF().alpha[chan].diffusefunc == colorchan.diffusefunc;
-      const u8 alpha_mask = shared_terms ? XF().alpha[chan].GetFullLightMask() : 0;
+      shared_terms = xf.alpha[chan].enablelighting &&
+                     xf.alpha[chan].attnfunc == colorchan.attnfunc &&
+                     xf.alpha[chan].diffusefunc == colorchan.diffusefunc;
+      const u8 alpha_mask = shared_terms ? xf.alpha[chan].GetFullLightMask() : 0;
       for (int i = 0; i < 8; ++i)
       {
         if ((mask | alpha_mask) & (1 << i))
         {
-          terms[i] = CalculateLightTerms(dst->mvPosition, dst->normal[0], GetLight(i), colorchan);
+          const LightPointer* const light = GetLight(xf, i);
+          terms[i] = CalculateLightTerms(dst->mvPosition, dst->normal[0], light, colorchan);
           if (mask & (1 << i))
-            LightColor(terms[i], GetLight(i), colorchan, lightCol);
+            LightColor(terms[i], light, colorchan, lightCol);
         }
       }
 
@@ -397,29 +393,30 @@ void TransformColor(const InputVertexData* src, OutputVertexData* dst)
     }
 
     // alpha
-    const LitChannel& alphachan = XF().alpha[chan];
+    const LitChannel& alphachan = xf.alpha[chan];
     if (alphachan.matsource == MatSource::Vertex)
       matcolor[0] = src->color[chan][0];
     else
-      matcolor[0] = XF().matColor[chan] & 0xff;
+      matcolor[0] = xf.matColor[chan] & 0xff;
 
-    if (XF().alpha[chan].enablelighting)
+    if (xf.alpha[chan].enablelighting)
     {
       float lightCol;
       if (alphachan.ambsource == AmbSource::Vertex)
         lightCol = src->color[chan][0];
       else
-        lightCol = static_cast<float>(XF().ambColor[chan] & 0xff);
+        lightCol = static_cast<float>(xf.ambColor[chan] & 0xff);
 
       const u8 mask = alphachan.GetFullLightMask();
       for (int i = 0; i < 8; ++i)
       {
         if (mask & (1 << i))
         {
+          const LightPointer* const light = GetLight(xf, i);
           const LightTerms t =
               shared_terms ? terms[i] :
-                             CalculateLightTerms(dst->mvPosition, dst->normal[0], GetLight(i), alphachan);
-          LightAlpha(t, GetLight(i), alphachan, lightCol);
+                             CalculateLightTerms(dst->mvPosition, dst->normal[0], light, alphachan);
+          LightAlpha(t, light, alphachan, lightCol);
         }
       }
 
@@ -437,20 +434,21 @@ void TransformColor(const InputVertexData* src, OutputVertexData* dst)
   }
 }
 
-void TransformTexCoord(const InputVertexData* src, OutputVertexData* dst)
+void TransformTexCoord(const XFMemory& xf, const BPMemory& bp, const InputVertexData* src,
+                       OutputVertexData* dst)
 {
-  for (u32 coordNum = 0; coordNum < XF().numTexGen.numTexGens; coordNum++)
+  for (u32 coordNum = 0; coordNum < xf.numTexGen.numTexGens; coordNum++)
   {
-    const TexMtxInfo& texinfo = XF().texMtxInfo[coordNum];
+    const TexMtxInfo& texinfo = xf.texMtxInfo[coordNum];
 
     switch (texinfo.texgentype)
     {
     case TexGenType::Regular:
-      TransformTexCoordRegular(texinfo, coordNum, src, dst);
+      TransformTexCoordRegular(xf, texinfo, coordNum, src, dst);
       break;
     case TexGenType::EmbossMap:
     {
-      const LightPointer* light = (const LightPointer*)&XF().lights[texinfo.embosslightshift];
+      const LightPointer* light = (const LightPointer*)&xf.lights[texinfo.embosslightshift];
 
       Vec3 ldir = (light->pos - dst->mvPosition).Normalized();
       float d1 = ldir.Dot(dst->normal[1]);
@@ -479,10 +477,10 @@ void TransformTexCoord(const InputVertexData* src, OutputVertexData* dst)
     }
   }
 
-  for (u32 coordNum = 0; coordNum < XF().numTexGen.numTexGens; coordNum++)
+  for (u32 coordNum = 0; coordNum < xf.numTexGen.numTexGens; coordNum++)
   {
-    dst->texCoords[coordNum].x *= BP().texcoords[coordNum].s.scale_minus_1 + 1;
-    dst->texCoords[coordNum].y *= BP().texcoords[coordNum].t.scale_minus_1 + 1;
+    dst->texCoords[coordNum].x *= bp.texcoords[coordNum].s.scale_minus_1 + 1;
+    dst->texCoords[coordNum].y *= bp.texcoords[coordNum].t.scale_minus_1 + 1;
   }
 }
 }  // namespace TransformUnit

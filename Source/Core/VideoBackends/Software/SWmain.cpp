@@ -45,7 +45,10 @@ public:
   }
   u32 GetQueryResult(PerfQueryType type) override { return EfbInterface::GetPerfQueryResult(type); }
   // Called on the GPU thread when IsFlushed returns false, before results are read
-  void FlushResults() override { Rasterizer::Sync(); }
+  void FlushResults() override
+  {
+    Rasterizer::Sync();
+  }
   bool IsFlushed() const override { return !Rasterizer::HasUnmergedWork(); }
 };
 
@@ -127,9 +130,11 @@ bool VideoSoftware::Initialize(const WindowSystemInfo& wsi)
     return false;
   }
 
-  SWFrontEnd::Init([](const SWFrontEnd::DrawInfo& info, const u8* vertices, const u16* indices) {
-    static_cast<SWVertexLoader*>(g_vertex_manager.get())->DrawPrepared(info, vertices, indices);
-  });
+  SWFrontEnd::Init([](const SWFrontEnd::DrawInfo& info, const XFMemory& xf, const u8* vertices,
+                      const u16* indices) {
+    static_cast<SWVertexLoader*>(g_vertex_manager.get())
+        ->DrawPrepared(info, xf, vertices, indices);
+  }, SWVertexLoader::PrepareBatch);
   return true;
 }
 

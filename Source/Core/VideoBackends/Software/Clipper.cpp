@@ -47,11 +47,6 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include "VideoCommon/Statistics.h"
 #include "VideoCommon/XFMemory.h"
 
-#include "VideoBackends/Software/SWGpuState.h"
-
-using SWGpuState::BP;
-using SWGpuState::XF;
-
 namespace Clipper
 {
 enum
@@ -318,8 +313,9 @@ static void ClipLine(int* indices)
   }
 }
 
-void ProcessTriangle(ClipContext& context, TriangleSink& sink, OutputVertexData* v0,
-                     OutputVertexData* v1, OutputVertexData* v2)
+void ProcessTriangle(ClipContext& context, TriangleSink& sink, const XFMemory& xf,
+                     const BPMemory& bp, OutputVertexData* v0, OutputVertexData* v1,
+                     OutputVertexData* v2)
 {
   OutputVertexData** const Vertices = context.vertices;
 
@@ -331,28 +327,28 @@ void ProcessTriangle(ClipContext& context, TriangleSink& sink, OutputVertexData*
     return;
   }
 
-  bool backface = IsBackface(v0, v1, v2);
+  bool backface = IsBackface(xf, v0, v1, v2);
 
   if (!backface)
   {
-    if (BP().genMode.cull_mode == CullMode::Back || BP().genMode.cull_mode == CullMode::All)
+    if (bp.genMode.cull_mode == CullMode::Back || bp.genMode.cull_mode == CullMode::All)
     {
       // cull frontfacing - we still need to update the slope for zfreeze
-      PerspectiveDivide(v0);
-      PerspectiveDivide(v1);
-      PerspectiveDivide(v2);
+      PerspectiveDivide(xf, v0);
+      PerspectiveDivide(xf, v1);
+      PerspectiveDivide(xf, v2);
       sink.Culled(v0, v1, v2);
       return;
     }
   }
   else
   {
-    if (BP().genMode.cull_mode == CullMode::Front || BP().genMode.cull_mode == CullMode::All)
+    if (bp.genMode.cull_mode == CullMode::Front || bp.genMode.cull_mode == CullMode::All)
     {
       // cull backfacing - we still need to update the slope for zfreeze
-      PerspectiveDivide(v0);
-      PerspectiveDivide(v2);
-      PerspectiveDivide(v1);
+      PerspectiveDivide(xf, v0);
+      PerspectiveDivide(xf, v2);
+      PerspectiveDivide(xf, v1);
       sink.Culled(v0, v2, v1);
       return;
     }
@@ -383,7 +379,7 @@ void ProcessTriangle(ClipContext& context, TriangleSink& sink, OutputVertexData*
   // is a guardband (and with certain scissor configurations, things can show up in it)
   // Mario Party 8 in widescreen breaks without this: https://bugs.dolphin-emu.org/issues/12769
   bool skip_clipping = false;
-  if (XF().clipDisable.disable_clipping_detection)
+  if (xf.clipDisable.disable_clipping_detection)
   {
     // If any w coordinate is negative, then the perspective divide will flip coordinates, breaking
     // various assumptions (including backface).  So, we still need to do clipping in that case.
@@ -401,9 +397,9 @@ void ProcessTriangle(ClipContext& context, TriangleSink& sink, OutputVertexData*
     ASSERT(i < NUM_INDICES);
     if (indices[i] != SKIP_FLAG)
     {
-      PerspectiveDivide(Vertices[indices[i]]);
-      PerspectiveDivide(Vertices[indices[i + 1]]);
-      PerspectiveDivide(Vertices[indices[i + 2]]);
+      PerspectiveDivide(xf, Vertices[indices[i]]);
+      PerspectiveDivide(xf, Vertices[indices[i + 1]]);
+      PerspectiveDivide(xf, Vertices[indices[i + 2]]);
 
       sink.Draw(Vertices[indices[i]], Vertices[indices[i + 1]], Vertices[indices[i + 2]]);
     }
@@ -420,33 +416,40 @@ namespace
 class DrawingSink final : public TriangleSink
 {
 public:
+  explicit DrawingSink(const BPMemory& bp) : m_bp(bp) {}
+
   void Rejected() override { INCSTAT(g_stats.this_frame.num_triangles_rejected); }
   void Culled(const OutputVertexData* v0, const OutputVertexData* v1,
               const OutputVertexData* v2) override
   {
-    Rasterizer::UpdateZSlope(v0, v1, v2, BP().scissorOffset.x * 2, BP().scissorOffset.y * 2);
+    Rasterizer::UpdateZSlope(m_bp, v0, v1, v2, m_bp.scissorOffset.x * 2,
+                             m_bp.scissorOffset.y * 2);
     INCSTAT(g_stats.this_frame.num_triangles_culled);
   }
   void Clipped() override { INCSTAT(g_stats.this_frame.num_triangles_clipped); }
   void Draw(const OutputVertexData* v0, const OutputVertexData* v1,
             const OutputVertexData* v2) override
   {
-    Rasterizer::DrawTriangleFrontFace(v0, v1, v2);
+    Rasterizer::DrawTriangleFrontFace(m_bp, v0, v1, v2);
   }
+
+private:
+  const BPMemory& m_bp;
 };
 }  // namespace
 
-void ProcessTriangle(OutputVertexData* v0, OutputVertexData* v1, OutputVertexData* v2)
+void ProcessTriangle(const XFMemory& xf, const BPMemory& bp, OutputVertexData* v0,
+                     OutputVertexData* v1, OutputVertexData* v2)
 {
   INCSTAT(g_stats.this_frame.num_triangles_in);
-  DrawingSink sink;
-  ProcessTriangle(s_context, sink, v0, v1, v2);
+  DrawingSink sink(bp);
+  ProcessTriangle(s_context, sink, xf, bp, v0, v1, v2);
 }
 
-static void CopyLineVertex(OutputVertexData* dst, const OutputVertexData* src, int px, int py,
-                           bool apply_line_offset)
+static void CopyLineVertex(const XFMemory& xf, const BPMemory& bp, OutputVertexData* dst,
+                           const OutputVertexData* src, int px, int py, bool apply_line_offset)
 {
-  const float line_half_width = BP().lineptwidth.linesize / 12.0f;
+  const float line_half_width = bp.lineptwidth.linesize / 12.0f;
 
   dst->projectedPosition = src->projectedPosition;
   dst->screenPosition.x = src->screenPosition.x + px * line_half_width;
@@ -458,20 +461,21 @@ static void CopyLineVertex(OutputVertexData* dst, const OutputVertexData* src, i
 
   dst->texCoords = src->texCoords;
 
-  if (apply_line_offset && LINE_PT_TEX_OFFSETS[BP().lineptwidth.lineoff] != 0)
+  if (apply_line_offset && LINE_PT_TEX_OFFSETS[bp.lineptwidth.lineoff] != 0)
   {
-    for (u32 coord_num = 0; coord_num < XF().numTexGen.numTexGens; coord_num++)
+    for (u32 coord_num = 0; coord_num < xf.numTexGen.numTexGens; coord_num++)
     {
-      if (BP().texcoords[coord_num].s.line_offset)
+      if (bp.texcoords[coord_num].s.line_offset)
       {
-        dst->texCoords[coord_num].x += (BP().texcoords[coord_num].s.scale_minus_1 + 1) *
-                                       LINE_PT_TEX_OFFSETS[BP().lineptwidth.lineoff];
+        dst->texCoords[coord_num].x += (bp.texcoords[coord_num].s.scale_minus_1 + 1) *
+                                       LINE_PT_TEX_OFFSETS[bp.lineptwidth.lineoff];
       }
     }
   }
 }
 
-void ProcessLine(OutputVertexData* lineV0, OutputVertexData* lineV1)
+void ProcessLine(const XFMemory& xf, const BPMemory& bp, OutputVertexData* lineV0,
+                 OutputVertexData* lineV1)
 {
   OutputVertexData** const Vertices = s_context.vertices;
   int indices[4] = {0, 1, SKIP_FLAG, SKIP_FLAG};
@@ -489,8 +493,8 @@ void ProcessLine(OutputVertexData* lineV0, OutputVertexData* lineV1)
     OutputVertexData* v0 = Vertices[indices[0]];
     OutputVertexData* v1 = Vertices[indices[1]];
 
-    PerspectiveDivide(v0);
-    PerspectiveDivide(v1);
+    PerspectiveDivide(xf, v0);
+    PerspectiveDivide(xf, v1);
 
     const float dx = v1->screenPosition.x - v0->screenPosition.x;
     const float dy = v1->screenPosition.y - v0->screenPosition.y;
@@ -511,22 +515,23 @@ void ProcessLine(OutputVertexData* lineV0, OutputVertexData* lineV1)
 
     OutputVertexData triangle[3];
 
-    CopyLineVertex(&triangle[0], v0, px, py, false);
-    CopyLineVertex(&triangle[1], v1, px, py, false);
-    CopyLineVertex(&triangle[2], v1, -px, -py, true);
+    CopyLineVertex(xf, bp, &triangle[0], v0, px, py, false);
+    CopyLineVertex(xf, bp, &triangle[1], v1, px, py, false);
+    CopyLineVertex(xf, bp, &triangle[2], v1, -px, -py, true);
 
     // ccw winding
-    Rasterizer::DrawTriangleFrontFace(&triangle[2], &triangle[1], &triangle[0]);
+    Rasterizer::DrawTriangleFrontFace(bp, &triangle[2], &triangle[1], &triangle[0]);
 
-    CopyLineVertex(&triangle[1], v0, -px, -py, true);
+    CopyLineVertex(xf, bp, &triangle[1], v0, -px, -py, true);
 
-    Rasterizer::DrawTriangleFrontFace(&triangle[0], &triangle[1], &triangle[2]);
+    Rasterizer::DrawTriangleFrontFace(bp, &triangle[0], &triangle[1], &triangle[2]);
   }
 }
 
-static void CopyPointVertex(OutputVertexData* dst, const OutputVertexData* src, bool px, bool py)
+static void CopyPointVertex(const XFMemory& xf, const BPMemory& bp, OutputVertexData* dst,
+                            const OutputVertexData* src, bool px, bool py)
 {
-  const float point_radius = BP().lineptwidth.pointsize / 12.0f;
+  const float point_radius = bp.lineptwidth.pointsize / 12.0f;
 
   dst->projectedPosition = src->projectedPosition;
   dst->screenPosition.x = src->screenPosition.x + (px ? 1 : -1) * point_radius;
@@ -538,12 +543,12 @@ static void CopyPointVertex(OutputVertexData* dst, const OutputVertexData* src, 
 
   dst->texCoords = src->texCoords;
 
-  const float point_offset = LINE_PT_TEX_OFFSETS[BP().lineptwidth.pointoff];
+  const float point_offset = LINE_PT_TEX_OFFSETS[bp.lineptwidth.pointoff];
   if (point_offset != 0)
   {
-    for (u32 coord_num = 0; coord_num < XF().numTexGen.numTexGens; coord_num++)
+    for (u32 coord_num = 0; coord_num < xf.numTexGen.numTexGens; coord_num++)
     {
-      const auto coord_info = BP().texcoords[coord_num];
+      const auto coord_info = bp.texcoords[coord_num];
       if (coord_info.s.point_offset)
       {
         if (px)
@@ -555,20 +560,20 @@ static void CopyPointVertex(OutputVertexData* dst, const OutputVertexData* src, 
   }
 }
 
-void ProcessPoint(OutputVertexData* center)
+void ProcessPoint(const XFMemory& xf, const BPMemory& bp, OutputVertexData* center)
 {
   // TODO: This isn't actually doing any clipping
-  PerspectiveDivide(center);
+  PerspectiveDivide(xf, center);
 
   OutputVertexData ll, lr, ul, ur;
 
-  CopyPointVertex(&ll, center, false, false);
-  CopyPointVertex(&lr, center, true, false);
-  CopyPointVertex(&ur, center, true, true);
-  CopyPointVertex(&ul, center, false, true);
+  CopyPointVertex(xf, bp, &ll, center, false, false);
+  CopyPointVertex(xf, bp, &lr, center, true, false);
+  CopyPointVertex(xf, bp, &ur, center, true, true);
+  CopyPointVertex(xf, bp, &ul, center, false, true);
 
-  Rasterizer::DrawTriangleFrontFace(&ll, &ul, &lr);
-  Rasterizer::DrawTriangleFrontFace(&ur, &lr, &ul);
+  Rasterizer::DrawTriangleFrontFace(bp, &ll, &ul, &lr);
+  Rasterizer::DrawTriangleFrontFace(bp, &ur, &lr, &ul);
 }
 
 bool IsTriviallyRejected(const OutputVertexData* v0, const OutputVertexData* v1,
@@ -581,7 +586,8 @@ bool IsTriviallyRejected(const OutputVertexData* v0, const OutputVertexData* v1,
   return mask != 0;
 }
 
-bool IsBackface(const OutputVertexData* v0, const OutputVertexData* v1, const OutputVertexData* v2)
+bool IsBackface(const XFMemory& xf, const OutputVertexData* v0, const OutputVertexData* v1,
+                const OutputVertexData* v2)
 {
   float x0 = v0->projectedPosition.x;
   float x1 = v1->projectedPosition.x;
@@ -599,20 +605,20 @@ bool IsBackface(const OutputVertexData* v0, const OutputVertexData* v1, const Ou
   // Jimmie Johnson's Anything with an Engine has a positive viewport, while other games have a
   // negative viewport.  The positive viewport does not require vertices to be vertically mirrored,
   // but the backface test does need to be inverted for things to be drawn.
-  if (XF().viewport.ht > 0)
+  if (xf.viewport.ht > 0)
     backface = !backface;
 
   return backface;
 }
 
-void PerspectiveDivide(OutputVertexData* vertex)
+void PerspectiveDivide(const XFMemory& xf, OutputVertexData* vertex)
 {
   Common::Vec4& projected = vertex->projectedPosition;
   Common::Vec3& screen = vertex->screenPosition;
 
   float wInverse = 1.0f / projected.w;
-  screen.x = projected.x * wInverse * XF().viewport.wd + XF().viewport.xOrig;
-  screen.y = projected.y * wInverse * XF().viewport.ht + XF().viewport.yOrig;
-  screen.z = projected.z * wInverse * XF().viewport.zRange + XF().viewport.farZ;
+  screen.x = projected.x * wInverse * xf.viewport.wd + xf.viewport.xOrig;
+  screen.y = projected.y * wInverse * xf.viewport.ht + xf.viewport.yOrig;
+  screen.z = projected.z * wInverse * xf.viewport.zRange + xf.viewport.farZ;
 }
 }  // namespace Clipper
