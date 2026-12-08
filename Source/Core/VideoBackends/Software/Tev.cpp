@@ -980,14 +980,76 @@ void Tev::DrawBlock(const BlockPixels& px)
     // Read every input before writing any register (inputs may alias the destinations).
     const auto& ci = stage.block_color_in;
     const auto& ai = stage.block_alpha_in;
-    const __m128i alpha =
-        combine(file[ai[0]], file[ai[1]], file[ai[2]], file[ai[3]], stage.block_alpha);
-    const __m128i blue =
-        combine(file[ci[0]], file[ci[3]], file[ci[6]], file[ci[9]], stage.block_color);
-    const __m128i green =
-        combine(file[ci[1]], file[ci[4]], file[ci[7]], file[ci[10]], stage.block_color);
-    const __m128i red =
-        combine(file[ci[2]], file[ci[5]], file[ci[8]], file[ci[11]], stage.block_color);
+    const StageProgram::BlockCombiner& color_program = stage.block_color;
+    const StageProgram::BlockCombiner& alpha_program = stage.block_alpha;
+    __m128i alpha, blue, green, red;
+    if (!color_program.compare && !alpha_program.compare) [[likely]]
+    {
+      alpha = combine(file[ai[0]], file[ai[1]], file[ai[2]], file[ai[3]], alpha_program);
+      blue = combine(file[ci[0]], file[ci[3]], file[ci[6]], file[ci[9]], color_program);
+      green = combine(file[ci[1]], file[ci[4]], file[ci[7]], file[ci[10]], color_program);
+      red = combine(file[ci[2]], file[ci[5]], file[ci[8]], file[ci[11]], color_program);
+    }
+    else
+    {
+      // DrawColorCompare and DrawAlphaCompare, and the clamp that follows them, for 4 pixels:
+      // d + (a > b ? c : 0) or d + (a == b ? c : 0), with 8 bits of a, b and c and 11 bits of d
+      // (InputRegType), where a and b are a single channel, or the red, green and blue channels
+      // of the color inputs as one number of 16 or 24 bits (at most 24 bits, so that comparing
+      // them as signed numbers gives the same).
+      const auto low8 = [&](u8 entry) { return _mm_and_si128(file[entry], byte_mask); };
+      // What the modes R8, GR16 and BGR24 compare, for color input a (0) or b (1).
+      const auto color_key = [&](u32 input, u8 mode) {
+        __m128i key = low8(ci[3 * input + 2]);
+        if (mode != static_cast<u8>(TevCompareMode::R8))
+          key = _mm_or_si128(key, _mm_slli_epi32(low8(ci[3 * input + 1]), 8));
+        if (mode == static_cast<u8>(TevCompareMode::BGR24))
+          key = _mm_or_si128(key, _mm_slli_epi32(low8(ci[3 * input]), 16));
+        return key;
+      };
+      const auto compare = [&](__m128i a, __m128i b, u8 c_entry, u8 d_entry,
+                               const StageProgram::BlockCombiner& p) {
+        const __m128i passes = p.compare_gt ? _mm_cmpgt_epi32(a, b) : _mm_cmpeq_epi32(a, b);
+        const __m128i d = _mm_srai_epi32(_mm_slli_epi32(file[d_entry], 21), 21);
+        const __m128i result = _mm_add_epi32(d, _mm_and_si128(passes, low8(c_entry)));
+        return _mm_min_epi32(_mm_max_epi32(result, lanes(p.lo)), lanes(p.hi));
+      };
+
+      if (!alpha_program.compare)
+      {
+        alpha = combine(file[ai[0]], file[ai[1]], file[ai[2]], file[ai[3]], alpha_program);
+      }
+      else if (alpha_program.compare_mode == static_cast<u8>(TevCompareMode::A8))
+      {
+        alpha = compare(low8(ai[0]), low8(ai[1]), ai[2], ai[3], alpha_program);
+      }
+      else
+      {
+        alpha = compare(color_key(0, alpha_program.compare_mode),
+                        color_key(1, alpha_program.compare_mode), ai[2], ai[3], alpha_program);
+      }
+
+      if (!color_program.compare)
+      {
+        blue = combine(file[ci[0]], file[ci[3]], file[ci[6]], file[ci[9]], color_program);
+        green = combine(file[ci[1]], file[ci[4]], file[ci[7]], file[ci[10]], color_program);
+        red = combine(file[ci[2]], file[ci[5]], file[ci[8]], file[ci[11]], color_program);
+      }
+      else if (color_program.compare_mode == static_cast<u8>(TevCompareMode::RGB8))
+      {
+        blue = compare(low8(ci[0]), low8(ci[3]), ci[6], ci[9], color_program);
+        green = compare(low8(ci[1]), low8(ci[4]), ci[7], ci[10], color_program);
+        red = compare(low8(ci[2]), low8(ci[5]), ci[8], ci[11], color_program);
+      }
+      else
+      {
+        const __m128i a = color_key(0, color_program.compare_mode);
+        const __m128i b = color_key(1, color_program.compare_mode);
+        blue = compare(a, b, ci[6], ci[9], color_program);
+        green = compare(a, b, ci[7], ci[10], color_program);
+        red = compare(a, b, ci[8], ci[11], color_program);
+      }
+    }
     const u32 cdest = BLOCK_REG + 4 * static_cast<u32>(stage.color.dest);
     file[cdest + 1] = blue;
     file[cdest + 2] = green;
@@ -1293,8 +1355,8 @@ void Tev::BuildStagePrograms()
 {
   const BPMemory& bp = m_state->bp;
 
-  // DrawBlock handles batches without indirect stages, compare modes, bump alpha and z textures,
-  // where no stage reads the texture color before a stage has sampled a texture.
+  // DrawBlock handles batches without indirect stages, bump alpha and z textures, where no stage
+  // reads the texture color before a stage has sampled a texture.
   bool blocks_ok = false;
 #if defined(_M_X86_64)
   // DOLPHIN_SW_BLOCKS=0 turns DrawBlock off (for comparisons).
@@ -1478,20 +1540,25 @@ void Tev::BuildStagePrograms()
     }
     for (u32 i = 0; i < stage.num_block_consts; i++)
       stage.block_const_lanes[i].fill(stage.block_consts[i]);
-    const auto block_combiner = [](const CombinerProgram& p, StageProgram::BlockCombiner* out) {
-      out->round.fill(p.round);
-      out->bias.fill(p.bias);
+    // (In compare mode the scale and op fields mean something else, and p's bias, shifts and
+    // rounding are left over from an earlier batch: see above.)
+    const auto block_combiner = [](const CombinerProgram& p, bool compare_gt, u32 compare_mode,
+                                   StageProgram::BlockCombiner* out) {
+      out->round.fill(p.compare ? 0 : p.round);
+      out->bias.fill(p.compare ? 0 : p.bias);
       out->lo.fill(p.clamp ? 0 : -1024);
       out->hi.fill(p.clamp ? 255 : 1023);
-      out->lshift = p.lshift;
-      out->rshift = p.rshift != 0;
-      out->sub = p.sub;
+      out->lshift = p.compare ? 0 : p.lshift;
+      out->rshift = !p.compare && p.rshift != 0;
+      out->sub = !p.compare && p.sub;
+      out->compare = p.compare;
+      out->compare_gt = p.compare && compare_gt;
+      out->compare_mode = p.compare ? static_cast<u8>(compare_mode) : 0;
     };
-    if (!stage.color.compare && !stage.alpha.compare)
-    {
-      block_combiner(stage.color, &stage.block_color);
-      block_combiner(stage.alpha, &stage.block_alpha);
-    }
+    block_combiner(stage.color, cc.comparison == TevComparison::GT,
+                   static_cast<u32>(cc.compare_mode.Value()), &stage.block_color);
+    block_combiner(stage.alpha, ac.comparison == TevComparison::GT,
+                   static_cast<u32>(ac.compare_mode.Value()), &stage.block_alpha);
 
     if (stage.tex_enable)
     {
@@ -1503,8 +1570,7 @@ void Tev::BuildStagePrograms()
         blocks_ok = false;
       }
     }
-    if (!stage.indirect_trivial || stage.color.compare || stage.alpha.compare ||
-        (reads_tex && !tex_sampled) ||
+    if (!stage.indirect_trivial || (reads_tex && !tex_sampled) ||
         (stage.ras_chan != RasColorChan::Color0 && stage.ras_chan != RasColorChan::Color1 &&
          stage.ras_chan != RasColorChan::Zero))
     {

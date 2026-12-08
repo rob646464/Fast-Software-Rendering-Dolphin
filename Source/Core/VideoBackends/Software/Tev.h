@@ -311,6 +311,12 @@ class Tev
       u8 lshift;
       bool rshift;
       bool sub;
+      // Compare mode (the bias field says Compare): the combiner is d + (a > b ? c : 0) or
+      // d + (a == b ? c : 0) instead, and only the clamp range above applies.
+      bool compare;
+      bool compare_gt;
+      // What is compared (TevCompareMode).
+      u8 compare_mode;
     };
     BlockCombiner block_color;
     BlockCombiner block_alpha;
