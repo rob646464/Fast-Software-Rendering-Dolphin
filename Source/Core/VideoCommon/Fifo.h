@@ -26,6 +26,14 @@ struct EventType;
 
 namespace Fifo
 {
+// While the GPU runs on the CPU thread (RunGpuOnCpu), the emulated CPU doesn't, so guest RAM can
+// then only change through the GPU's own copies (or threads that run on their own: DSP LLE on its
+// thread, some Wii devices). g_ram_epoch changes at the start and the end of every such GPU time
+// slice and at every EFB copy; g_gpu_slice_depth is nonzero within a slice. Both are only used on
+// the CPU thread.
+extern u64 g_ram_epoch;
+extern int g_gpu_slice_depth;
+
 // Used for diagnostics.
 enum class SyncGPUReason
 {

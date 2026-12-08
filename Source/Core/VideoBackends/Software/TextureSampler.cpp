@@ -24,6 +24,8 @@
 #include "Common/MsgHandler.h"
 #include "Common/SpanUtils.h"
 #include "Common/Swap.h"
+#include "Core/DSPEmulator.h"
+#include "Core/HW/DSP.h"
 #include "Core/HW/Memmap.h"
 #include "Core/System.h"
 
@@ -31,6 +33,7 @@
 #include "VideoBackends/Software/BatchState.h"
 #include "VideoBackends/Software/Rasterizer.h"
 #include "VideoCommon/BPMemory.h"
+#include "VideoCommon/Fifo.h"
 #include "VideoCommon/LookUpTables.h"
 #include "VideoCommon/TextureDecoder.h"
 #include "VideoCommon/TextureDecoder_Util.h"
@@ -468,6 +471,45 @@ XXH128_hash_t HashImage(std::span<const u8> image, bool on_gpu_thread)
   return XXH3_128bits(chunk_hashes.data(), num_chunks * sizeof(XXH128_hash_t));
 }
 
+// The hash of an image span in RAM, remembered on the GPU thread within one GPU time slice for as
+// long as no EFB copy happens (see Fifo::g_ram_epoch): RAM can't change in between, so neither can
+// the hash. Not for spans in TMEM (which loads change), nor when RAM may change on another thread
+// meanwhile (DSP LLE, which may run on its own thread, and Wii devices).
+struct ImageHashMemo
+{
+  const u8* data = nullptr;
+  size_t size = 0;
+  u64 epoch = 0;
+  XXH128_hash_t hash{};
+};
+std::array<ImageHashMemo, 64> s_image_hash_memo{};
+
+XXH128_hash_t HashImageOnGpuThread(std::span<const u8> image)
+{
+  const u8* const tmem = s_tex_mem.data();
+  if (Fifo::g_gpu_slice_depth == 0 || image.empty() ||
+      (image.data() >= tmem && image.data() < tmem + s_tex_mem.size()))
+  {
+    return HashImage(image, true);
+  }
+  auto& system = Core::System::GetInstance();
+  if (system.IsWii() || system.GetDSP().GetDSPEmulator()->IsLLE())
+    return HashImage(image, true);
+
+  const uintptr_t p = reinterpret_cast<uintptr_t>(image.data());
+  ImageHashMemo& memo = s_image_hash_memo[((p >> 5) ^ (p >> 11) ^ image.size()) %
+                                          s_image_hash_memo.size()];
+  if (memo.epoch == Fifo::g_ram_epoch && memo.data == image.data() && memo.size == image.size())
+  {
+    return memo.hash;
+  }
+  memo.hash = HashImage(image, true);
+  memo.data = image.data();
+  memo.size = image.size();
+  memo.epoch = Fifo::g_ram_epoch;
+  return memo.hash;
+}
+
 enum class DecodePath
 {
   PerTexel,
@@ -787,7 +829,10 @@ const DecodedLevel* LookupLevel(const BPMemory& bp, u8 texmap, s32 mip, bool on_
     XXH128_hash_t image;
     XXH128_hash_t image_odd;
     XXH128_hash_t tlut;
-  } hashes = {hashed_params, HashImage(image, on_gpu_thread), {}, {}};
+  } hashes = {hashed_params,
+              on_gpu_thread ? HashImageOnGpuThread(image) : HashImage(image, false),
+              {},
+              {}};
   if (!image_odd.empty())
     hashes.image_odd = XXH3_128bits(image_odd.data(), image_odd.size());
   if (!tlut.empty())

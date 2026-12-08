@@ -34,6 +34,9 @@
 
 namespace Fifo
 {
+u64 g_ram_epoch = 0;
+int g_gpu_slice_depth = 0;
+
 static constexpr int GPU_TIME_SLOT_SIZE = 1000;
 
 FifoManager::FifoManager(Core::System& system) : m_system{system}
@@ -444,6 +447,8 @@ int FifoManager::RunGpuOnCpu(int ticks)
   auto& command_processor = m_system.GetCommandProcessor();
   auto& fifo = command_processor.GetFifo();
   bool reset_simd_state = false;
+  g_ram_epoch++;
+  g_gpu_slice_depth++;
   int available_ticks = int(ticks * m_config_sync_gpu_overclock) + m_sync_ticks.load();
   while (fifo.bFF_GPReadEnable.load(std::memory_order_relaxed) &&
          fifo.CPReadWriteDistance.load(std::memory_order_relaxed) && !AtBreakpoint(m_system) &&
@@ -482,6 +487,9 @@ int FifoManager::RunGpuOnCpu(int ticks)
 
     fifo.CPReadWriteDistance.fetch_sub(GPFifo::GATHER_PIPE_SIZE, std::memory_order_relaxed);
   }
+
+  g_gpu_slice_depth--;
+  g_ram_epoch++;
 
   command_processor.SetCPStatusFromGPU();
 
