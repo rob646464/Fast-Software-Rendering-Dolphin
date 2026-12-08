@@ -395,6 +395,13 @@ public:
   void WaitForIdle();
 
   bool HasUnmergedWork() const { return m_unmerged.load(std::memory_order_acquire); }
+  // Whether the caller runs a callback with this much work (see RunParallel) alone.
+  bool ShouldRunInline(u32 work) const
+  {
+    if (m_lanes.empty())
+      return false;
+    return work == 0;
+  }
 
 private:
   // The EFB rows are divided between lanes (more lanes than threads). Each lane processes every
@@ -1547,10 +1554,16 @@ static void RunJob(RasterContext& ctx, int band_index, int num_bands)
   }
 }
 
-void RunParallel(const std::function<void(int index, int count)>& func)
+void RunParallel(const std::function<void(int index, int count)>& func, u32 work)
 {
   SWFrontEnd::Drain();
   s_pool.Sync();
+
+  if (s_pool.ShouldRunInline(work))
+  {
+    func(0, 1);
+    return;
+  }
 
   BatchState& state = s_pool.AllocateBatch();
   std::memcpy(static_cast<void*>(&state.bp), &bpmem, sizeof(BPMemory));

@@ -3402,9 +3402,37 @@ void TextureCacheBase::CopyRenderTargetToRam(RcTcacheEntry& entry,
     // We can't defer if there is no VRAM copy (since we need to update the hash).
     if (!resolved_data.copy_to_vram || !defer_write)
     {
+      // With a stride below the length of a row, the rows overlap in memory. Hardware tests (see
+      // BPStructs) found that the number of bytes written doesn't depend on the stride, so every
+      // row is written in full. That they are written from the first to the last, each one over
+      // the end of the one before it, is an assumption (shared with the other video backends
+      // Dolphin has, which copy whole rows in that order: the general path of ReadTexels). The
+      // end of the last row then lies beyond the covered range. The software renderer encodes
+      // into the layout the copy has in memory (its staging texture is mapped with the stride of
+      // the copy, and holds no rows beyond num_blocks_y), of which WriteEFBCopyToRAM copies one
+      // stride per row, so the end of the last row is copied here: up to bytes_per_row, the row
+      // that the texture cache works with. (Not for copies in the XFB format, whatever else they
+      // are flagged as: EncodeXFB handles those, and lays them out differently.)
+      const u32 dest_stride = resolved_data.source_data.dest_stride;
+      if (resolved_data.source_data.efbcopy_format != EFBCopyFormat::XFB &&
+          dest_stride < resolved_data.bytes_per_row && resolved_data.num_blocks_y != 0 &&
+          staging_texture->GetMappedStride() == dest_stride)
+      {
+        const size_t tail_size = resolved_data.bytes_per_row - dest_stride;
+        const std::span<u8> memory_left =
+            Core::System::GetInstance().GetMemory().GetSpanForAddress(
+                resolved_data.source_data.dest_address);
+        if (memory_left.data() == dst &&
+            memory_left.size() >= resolved_data.covered_range + tail_size)
+        {
+          std::memcpy(dst + resolved_data.covered_range,
+                      staging_texture->GetMappedPointer() + resolved_data.covered_range, tail_size);
+        }
+      }
+
       // Immediately flush it.
       WriteEFBCopyToRAM(dst, resolved_data.bytes_per_row / sizeof(u32), resolved_data.num_blocks_y,
-                        resolved_data.source_data.dest_stride, std::move(staging_texture));
+                        dest_stride, std::move(staging_texture));
     }
     else
     {

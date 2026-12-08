@@ -32,8 +32,10 @@ void SetHostFloatControl(u64 control);
 void QueueClear();
 
 // Waits for all queued work, then runs func(index, count) for every index in [0, count) on the
-// rasterizer threads, and waits for it to finish. Must be called on the GPU thread.
-void RunParallel(const std::function<void(int index, int count)>& func);
+// rasterizer threads, and waits for it to finish. Must be called on the GPU thread. work is the
+// size of the whole job in EFB pixels: a job of size 0 runs as func(0, 1) on the calling thread
+// instead (for work whose parts must run in order).
+void RunParallel(const std::function<void(int index, int count)>& func, u32 work = ~0u);
 
 // Helper threads for work that splits into independent chunks (transforming vertices), separate
 // from the rasterizer threads so that the work doesn't wait behind queued rasterization. One

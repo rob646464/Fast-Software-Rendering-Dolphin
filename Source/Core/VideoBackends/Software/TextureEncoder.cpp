@@ -3,6 +3,8 @@
 
 #include "VideoBackends/Software/TextureEncoder.h"
 
+#include <algorithm>
+
 #include "Common/Align.h"
 #include "Common/Assert.h"
 #include "Common/CommonTypes.h"
@@ -212,6 +214,14 @@ static inline void BoxfilterRGB_to_xx8(const u8* src, u8* x1, u8* x2, int comp1,
 static thread_local int s_row_index = 0;
 static thread_local int s_row_count = 1;
 
+// The number of rows of blocks that the texture cache reads back. The size register gives more
+// for a copy that was clamped to the bottom of the EFB, and for a half size copy whose height is
+// odd and halves to a whole number of blocks. Those rows aren't encoded: they would be read from
+// outside the copy (from outside the EFB even), nothing of them reaches memory while the stride
+// is at least the length of a row, and below that they would land on the end of the last row
+// that is read back.
+static thread_local u32 s_row_limit = 0xffff;
+
 static void SetBlockDimensions(int blkWidthLog2, int blkHeightLog2, u16* sBlkCount, u16* tBlkCount,
                                u16* sBlkSize, u16* tBlkSize)
 {
@@ -220,10 +230,36 @@ static void SetBlockDimensions(int blkWidthLog2, int blkHeightLog2, u16* sBlkCou
   u32 height = bpmem.copyTexSrcWH.y >> bpmem.triggerEFBCopy.half_scale;
 
   *sBlkCount = (width >> blkWidthLog2) + 1;
-  *tBlkCount = (height >> blkHeightLog2) + 1;
+  *tBlkCount = static_cast<u16>(std::min<u32>((height >> blkHeightLog2) + 1, s_row_limit));
 
   *sBlkSize = 1 << blkWidthLog2;
   *tBlkSize = 1 << blkHeightLog2;
+}
+
+// The number of bytes that the encoders write for each row of blocks. Like SetBlockDimensions, it
+// follows the size register, so it can be more than the row that the texture cache works with
+// (which is clamped to the EFB, and for half size copies halves the width before rounding it up
+// to whole blocks).
+static u32 GetEncodedRowBytes(EFBCopyFormat format)
+{
+  int block_width_log2 = 2;
+  switch (format)
+  {
+  case EFBCopyFormat::R4:
+  case EFBCopyFormat::R8_0x1:
+  case EFBCopyFormat::R8:
+  case EFBCopyFormat::RA4:
+  case EFBCopyFormat::A8:
+  case EFBCopyFormat::G8:
+  case EFBCopyFormat::B8:
+    block_width_log2 = 3;
+    break;
+  default:
+    break;
+  }
+  const u32 width = bpmem.copyTexSrcWH.x >> bpmem.triggerEFBCopy.half_scale;
+  const u32 block_count = (width >> block_width_log2) + 1;
+  return block_count * (format == EFBCopyFormat::RGBA8 ? 64 : 32);
 }
 
 static void SetSpans(int sBlkSize, int tBlkSize, s32* tSpan, s32* sBlkSpan, s32* tBlkSpan,
@@ -1452,6 +1488,7 @@ void EncodeEfbCopy(u8* dst, const EFBCopyParams& params, u32 native_width, u32 b
   const auto encode_rows = [&](int index, int count) {
     s_row_index = index;
     s_row_count = count;
+    s_row_limit = num_blocks_y;
     if (scale_by_half)
     {
       switch (params.efb_format)
@@ -1494,7 +1531,12 @@ void EncodeEfbCopy(u8* dst, const EFBCopyParams& params, u32 native_width, u32 b
     }
     s_row_count = 1;
   };
-  Rasterizer::RunParallel(encode_rows);
+  // With a stride smaller than what a row of blocks writes, each row of blocks overwrites the end
+  // of the one before it, so the rows have to be written in order.
+  const u32 row_bytes = std::max(bytes_per_row, GetEncodedRowBytes(params.copy_format));
+  const u32 work =
+      memory_stride < row_bytes ? 0 : u32(src_rect.GetWidth()) * u32(src_rect.GetHeight());
+  Rasterizer::RunParallel(encode_rows, work);
 }
 }  // namespace
 
