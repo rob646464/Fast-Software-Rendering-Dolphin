@@ -233,6 +233,10 @@ void SWVertexLoader::DrawSerial(u32 num_indices)
 
 bool SWVertexLoader::DrawParallel(u32 num_indices)
 {
+  // More than 2 color channels (which no game should ask for) write color slopes past the end of
+  // their array, which only DrawSerial keeps (it sets triangles up in place).
+  if (m_exec.bp->genMode.numcolchans > 2)
+    return false;
   u16 min_index = 0xffff;
   u16 max_index = 0;
   for (u32 i = 0; i < num_indices; i++)
