@@ -15,19 +15,25 @@ namespace TextureSampler
 // A mip level of a texture, decoded to 4 bytes per texel (as output by TexDecoder_DecodeTexel).
 struct DecodedLevel
 {
-  std::vector<u32> texels;
+  // width * height texels, owned by the cache. Nothing here changes while a batch can sample
+  // the level.
+  const u32* texels;
   int width;
   int height;
-  u64 last_used_batch = 0;
 };
 
 // Decodes (or finds in the cache) every texture level that the batch may sample, and stores
 // them in state.tex_levels. Called on the GPU thread when a batch is submitted.
 void ResolveTextures(BatchState& state);
 
-// Eviction may only happen while no batch that uses the cache is in flight.
+// Eviction may only happen on the GPU thread while no batch that uses the cache is in flight
+// (and not between ResolveTextures and the submission of its batch).
+// NeedsEviction: the cache is so far over its usual size that it's worth waiting for that.
 bool NeedsEviction();
 void Evict();
+// Evicts the least recently used levels if the cache is over its usual size. Cheap when it
+// isn't, so this is called wherever the rasterizer is idle anyway (see Rasterizer::Sync).
+void Trim();
 // Frees all decoded textures.
 void ClearCache();
 

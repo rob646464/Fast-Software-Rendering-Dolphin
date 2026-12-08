@@ -6,17 +6,24 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <new>
+#include <numeric>
 #include <span>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
+#include "Common/CPUDetect.h"
 #include "Common/CommonTypes.h"
 #include "Common/Inline.h"
 #include "Common/Intrinsics.h"
 #include "Common/MsgHandler.h"
 #include "Common/SpanUtils.h"
+#include "Common/Swap.h"
 #include "Core/HW/Memmap.h"
 #include "Core/System.h"
 
@@ -24,7 +31,9 @@
 #include "VideoBackends/Software/BatchState.h"
 #include "VideoBackends/Software/Rasterizer.h"
 #include "VideoCommon/BPMemory.h"
+#include "VideoCommon/LookUpTables.h"
 #include "VideoCommon/TextureDecoder.h"
+#include "VideoCommon/TextureDecoder_Util.h"
 
 #define XXH_STATIC_LINKING_ONLY
 #include <xxhash.h>
@@ -225,8 +234,8 @@ inline void DecodeTexel(const LevelSource& src, int s, int t, u8* texel)
 }
 
 // Decoded textures, in the spirit of PCSX2's GSTextureCacheSW. Instead of decoding up to 8 texels
-// for every sample, each mip level that is sampled during a batch is decoded once (with exactly
-// the same per-texel decoder) into a linear array of texels.
+// for every sample, each mip level that is sampled during a batch is decoded once (to exactly
+// what the per-texel decoder gives) into a linear array of texels.
 //
 // Entries are keyed by a hash of every byte that the decoder could read for that level (texture
 // data and palette), along with all other decoding parameters, so a texture whose contents change
@@ -246,12 +255,158 @@ struct LevelKeyHasher
   size_t operator()(const LevelKey& key) const { return static_cast<size_t>(key.hash.low64); }
 };
 
-constexpr size_t MAX_CACHE_BYTES = 256 * 1024 * 1024;
+// The cache normally holds up to TRIM_CACHE_BYTES of texels: Trim evicts the least recently used
+// levels beyond that wherever the rasterizer is idle anyway. Only if a game decodes so much
+// between two such points that the cache reaches MAX_CACHE_BYTES is it worth making the
+// rasterizer idle just to evict (NeedsEviction).
+constexpr size_t TRIM_CACHE_BYTES = 256 * 1024 * 1024;
+constexpr size_t MAX_CACHE_BYTES = 320 * 1024 * 1024;
+
+// Buffers of at least POOL_MIN_BYTES are kept for reuse when their level is evicted (up to
+// MAX_POOL_FREE_BYTES of them): a new block that big comes straight from the OS, which zeroes
+// each of its pages when it's first touched, and games that sample EFB copies decode megabytes
+// of new levels per frame (every copy is a new texture).
+constexpr size_t POOL_MIN_BYTES = 64 * 1024;
+constexpr size_t MAX_POOL_FREE_BYTES = 64 * 1024 * 1024;
 
 std::mutex s_cache_mutex;
-std::unordered_map<LevelKey, DecodedLevel, LevelKeyHasher> s_cache;
-size_t s_cache_bytes = 0;
+
+// Everything below is only used with s_cache_mutex held, unless noted.
+struct FreeTexels
+{
+  u32* texels;
+  size_t bytes;
+};
+std::vector<FreeTexels> s_free_texels;  // least recently freed first
+size_t s_free_texels_bytes = 0;
+
+// Returns an uninitialized buffer.
+u32* AllocateTexels(size_t bytes)
+{
+  if (bytes >= POOL_MIN_BYTES)
+  {
+    for (size_t i = s_free_texels.size(); i-- > 0;)
+    {
+      if (s_free_texels[i].bytes != bytes)
+        continue;
+      u32* const texels = s_free_texels[i].texels;
+      s_free_texels.erase(s_free_texels.begin() + i);
+      s_free_texels_bytes -= bytes;
+      return texels;
+    }
+  }
+  return static_cast<u32*>(::operator new(bytes, std::align_val_t(64)));
+}
+
+void DeleteTexels(u32* texels)
+{
+  ::operator delete(texels, std::align_val_t(64));
+}
+
+void FreeTexelsBuffer(u32* texels, size_t bytes)
+{
+  if (bytes < POOL_MIN_BYTES || bytes > MAX_POOL_FREE_BYTES)
+  {
+    DeleteTexels(texels);
+    return;
+  }
+  s_free_texels.push_back({texels, bytes});
+  s_free_texels_bytes += bytes;
+  size_t dropped = 0;
+  while (s_free_texels_bytes > MAX_POOL_FREE_BYTES)
+  {
+    s_free_texels_bytes -= s_free_texels[dropped].bytes;
+    DeleteTexels(s_free_texels[dropped].texels);
+    dropped++;
+  }
+  s_free_texels.erase(s_free_texels.begin(), s_free_texels.begin() + dropped);
+}
+
+struct alignas(64) CacheEntry
+{
+  CacheEntry() = default;
+  CacheEntry(const CacheEntry&) = delete;
+  CacheEntry& operator=(const CacheEntry&) = delete;
+  ~CacheEntry()
+  {
+    if (level.texels)
+      FreeTexelsBuffer(const_cast<u32*>(level.texels), bytes);
+  }
+
+  // Read by the rasterizer threads (without the mutex); not written once the entry is in use.
+  DecodedLevel level{};
+  // The bookkeeping is on a cache line of its own: it's written for every batch that uses the
+  // level, which would otherwise slow down every thread sampling it.
+  alignas(64) u64 last_used_batch = 0;
+  // Entries form a list from the least to the most recently used.
+  CacheEntry* lru_prev = nullptr;
+  CacheEntry* lru_next = nullptr;
+  const LevelKey* key = nullptr;  // the cache's own copy
+  size_t bytes = 0;
+};
+
+std::unordered_map<LevelKey, CacheEntry, LevelKeyHasher> s_cache;
+CacheEntry* s_lru_head = nullptr;
+CacheEntry* s_lru_tail = nullptr;
+// Written with the mutex held, read without it on the GPU thread.
+std::atomic<size_t> s_cache_bytes{0};
 u64 s_batch_counter = 0;
+
+void LruRemove(CacheEntry& entry)
+{
+  (entry.lru_prev ? entry.lru_prev->lru_next : s_lru_head) = entry.lru_next;
+  (entry.lru_next ? entry.lru_next->lru_prev : s_lru_tail) = entry.lru_prev;
+  entry.lru_prev = entry.lru_next = nullptr;
+}
+
+void LruPushBack(CacheEntry& entry)
+{
+  entry.lru_prev = s_lru_tail;
+  entry.lru_next = nullptr;
+  (s_lru_tail ? s_lru_tail->lru_next : s_lru_head) = &entry;
+  s_lru_tail = &entry;
+}
+
+void EvictTo(size_t target)
+{
+  while (s_lru_head && s_cache_bytes.load(std::memory_order_relaxed) > target)
+  {
+    CacheEntry& entry = *s_lru_head;
+    LruRemove(entry);
+    s_cache_bytes.fetch_sub(entry.bytes, std::memory_order_relaxed);
+    // A copy, as the key itself goes away with the entry (whose buffer is kept for reuse).
+    const LevelKey key = *entry.key;
+    s_cache.erase(key);
+  }
+}
+
+// DOLPHIN_SW_TEXDEC, for testing the decoders below: "0" decodes every level with the per-texel
+// decoder, "check" also does that for the levels that didn't need it and reports the ones that
+// come out different in the file named by DOLPHIN_SW_TEXDEC_LOG (the per-texel result is the
+// one used), "poison" fills buffers with garbage before they're decoded.
+enum class TexDecMode
+{
+  Fast,
+  PerTexel,
+  Check,
+  Poison,
+};
+
+TexDecMode GetTexDecMode()
+{
+  static const TexDecMode mode = [] {
+    const char* env = std::getenv("DOLPHIN_SW_TEXDEC");
+    const std::string_view value = env ? env : "";
+    if (value == "0")
+      return TexDecMode::PerTexel;
+    if (value == "check")
+      return TexDecMode::Check;
+    if (value == "poison")
+      return TexDecMode::Poison;
+    return TexDecMode::Fast;
+  }();
+  return mode;
+}
 
 // The size of an image in the given format, rounded up to whole blocks. The per-texel decoder
 // never reads beyond this (see TextureDecoderReadBoundsTest).
@@ -311,6 +466,278 @@ XXH128_hash_t HashImage(std::span<const u8> image, bool on_gpu_thread)
       hash_chunk(chunk);
   }
   return XXH3_128bits(chunk_hashes.data(), num_chunks * sizeof(XXH128_hash_t));
+}
+
+enum class DecodePath
+{
+  PerTexel,
+  Blocks,
+  Cmpr,
+};
+
+// The per-texel decoder defines what a level decodes to, but going through it for every texel is
+// slow. Other decoders may be used where they give exactly the same texels:
+// - Blocks: the whole-texture decoders of VideoCommon (the SSSE3 ones). They do the same
+//   arithmetic on the same bytes for these formats, but read whole blocks without checking that
+//   the bytes are there, so the level has to have all of its bytes (and palette).
+// - Cmpr: DecodeCmprBlockRows below. (The whole-texture CMPR decoder rounds the average of the two
+//   colors of a block down, where the per-texel one rounds it towards the first color.)
+DecodePath ChooseDecodePath(const LevelSource& src, int width, int height)
+{
+  if (GetTexDecMode() == TexDecMode::PerTexel || src.rgba8_from_tmem ||
+      !IsValidTextureFormat(src.texfmt) ||
+      src.image_src.size() != GetSizeInWholeBlocks(width, height, src.texfmt))
+  {
+    return DecodePath::PerTexel;
+  }
+
+  switch (src.texfmt)
+  {
+  case TextureFormat::CMPR:
+    return DecodePath::Cmpr;
+  case TextureFormat::C4:
+  case TextureFormat::C8:
+  case TextureFormat::C14X2:
+    if (!IsValidTLUTFormat(src.tlutfmt) ||
+        src.tlut.size() != static_cast<size_t>(TexDecoder_GetPaletteSize(src.texfmt)))
+    {
+      return DecodePath::PerTexel;
+    }
+    [[fallthrough]];
+  case TextureFormat::I4:
+  case TextureFormat::I8:
+  case TextureFormat::IA4:
+  case TextureFormat::IA8:
+  case TextureFormat::RGB565:
+  case TextureFormat::RGB5A3:
+  case TextureFormat::RGBA8:
+#if defined(_M_X86_64)
+    if (cpu_info.bSSSE3)
+      return DecodePath::Blocks;
+#endif
+    return DecodePath::PerTexel;
+  default:
+    return DecodePath::PerTexel;
+  }
+}
+
+#if defined(_M_X86_64)
+// Decodes the texel rows from first up to last (both at block boundaries; last may be beyond the
+// height of the level, when that isn't a whole number of blocks).
+void DecodeBlockRows(u32* texels, const LevelSource& src, int width, int height, int first,
+                     int last)
+{
+  const int block_width = TexDecoder_GetBlockWidthInTexels(src.texfmt);
+  const int block_height = TexDecoder_GetBlockHeightInTexels(src.texfmt);
+  const int padded_width = (width + block_width - 1) / block_width * block_width;
+  const size_t block_row_bytes =
+      size_t(padded_width) * block_height * TexDecoder_GetTexelSizeInNibbles(src.texfmt) / 2;
+  const auto decode = [&](u32* dst, int row, int num_rows) {
+    _TexDecoder_DecodeImpl(dst, src.image_src.data() + size_t(row / block_height) * block_row_bytes,
+                           padded_width, num_rows, src.texfmt, src.tlut.data(), src.tlutfmt);
+  };
+
+  int row = first;
+  if (padded_width == width)
+  {
+    // The rows of blocks that fit in the level are decoded in place.
+    const int fitting = std::min(last, height / block_height * block_height);
+    if (fitting > row)
+    {
+      decode(texels + size_t(row) * width, row, fitting - row);
+      row = fitting;
+    }
+  }
+  // The others go through a buffer, one row of blocks at a time, as the decoder writes whole
+  // blocks.
+  u32 block_row[8 * 1024];
+  for (; row < last; row += block_height)
+  {
+    decode(block_row, row, block_height);
+    for (int t = row; t < std::min(row + block_height, height); t++)
+    {
+      std::memcpy(&texels[size_t(t) * width], &block_row[size_t(t - row) * padded_width],
+                  size_t(width) * sizeof(u32));
+    }
+  }
+}
+#endif
+
+// Decodes the rows of 8x8 blocks from first up to last of a CMPR level: what the CMPR case of
+// TexDecoder_DecodeTexel does, with the colors of each 4x4 sub-block worked out once instead of
+// for each of its texels.
+void DecodeCmprBlockRows(u32* texels, const u8* image, int width, int height, int first, int last)
+{
+  const int width_blocks = ((width - 1) >> 3) + 1;
+  for (int t_block = first; t_block < last; t_block++)
+  {
+    for (int s_block = 0; s_block < width_blocks; s_block++)
+    {
+      const u8* const block = image + ((size_t(t_block) * width_blocks + s_block) << 5);
+      for (int sub = 0; sub < 4; sub++)
+      {
+        const int x0 = s_block * 8 + (sub & 1) * 4;
+        const int y0 = t_block * 8 + (sub >> 1) * 4;
+        if (x0 >= width || y0 >= height)
+          continue;
+
+        DXTBlock dxt;
+        std::memcpy(&dxt, block + sub * 8, sizeof(dxt));
+        const u16 c1 = Common::swap16(dxt.color1);
+        const u16 c2 = Common::swap16(dxt.color2);
+        const int blue1 = Convert5To8(c1 & 0x1F);
+        const int blue2 = Convert5To8(c2 & 0x1F);
+        const int green1 = Convert6To8((c1 >> 5) & 0x3F);
+        const int green2 = Convert6To8((c2 >> 5) & 0x3F);
+        const int red1 = Convert5To8((c1 >> 11) & 0x1F);
+        const int red2 = Convert5To8((c2 >> 11) & 0x1F);
+
+        u32 colors[4];
+        colors[0] = MakeRGBA(red1, green1, blue1, 255);
+        colors[1] = MakeRGBA(red2, green2, blue2, 255);
+        if (c1 > c2)
+        {
+          colors[2] =
+              MakeRGBA(DXTBlend(red2, red1), DXTBlend(green2, green1), DXTBlend(blue2, blue1), 255);
+          colors[3] =
+              MakeRGBA(DXTBlend(red1, red2), DXTBlend(green1, green2), DXTBlend(blue1, blue2), 255);
+        }
+        else
+        {
+          // The average of both colors, opaque and transparent.
+          colors[2] = MakeRGBA(std::midpoint(red1, red2), std::midpoint(green1, green2),
+                               std::midpoint(blue1, blue2), 255);
+          colors[3] = MakeRGBA(std::midpoint(red1, red2), std::midpoint(green1, green2),
+                               std::midpoint(blue1, blue2), 0);
+        }
+
+        const int num_rows = std::min(4, height - y0);
+        const int num_columns = std::min(4, width - x0);
+        for (int tt = 0; tt < num_rows; tt++)
+        {
+          const int line = dxt.lines[tt];
+          u32* const dst = &texels[size_t(y0 + tt) * width + x0];
+          for (int ss = 0; ss < num_columns; ss++)
+            dst[ss] = colors[(line >> (6 - 2 * ss)) & 3];
+        }
+      }
+    }
+  }
+}
+
+// Decodes a level into texels (width * height of them). on_gpu_thread: see LookupLevel.
+void DecodeLevel(u32* texels, const LevelSource& src, int width, int height, bool on_gpu_thread)
+{
+  const DecodePath path = ChooseDecodePath(src, width, height);
+
+  // Rows are independent of each other, so large levels are decoded on the helper threads, in
+  // chunks of rows (of whole blocks, for the decoders that work on blocks).
+  int rows_per_chunk = 8;
+  int min_parallel_texels = 4096;
+  int num_rows = height;
+  if (path != DecodePath::PerTexel)
+  {
+    rows_per_chunk = 32;
+    min_parallel_texels = 32768;
+    const int block_height = TexDecoder_GetBlockHeightInTexels(src.texfmt);
+    num_rows = (height + block_height - 1) / block_height * block_height;
+  }
+
+  const auto decode_rows = [&](u32 chunk) {
+    const int first = static_cast<int>(chunk) * rows_per_chunk;
+    const int last = std::min(first + rows_per_chunk, num_rows);
+    switch (path)
+    {
+    case DecodePath::PerTexel:
+      for (int t = first; t < last; t++)
+      {
+        for (int s = 0; s < width; s++)
+          DecodeTexel(src, s, t, reinterpret_cast<u8*>(&texels[size_t(t) * size_t(width) + s]));
+      }
+      break;
+    case DecodePath::Blocks:
+#if defined(_M_X86_64)
+      DecodeBlockRows(texels, src, width, height, first, last);
+#endif
+      break;
+    case DecodePath::Cmpr:
+      DecodeCmprBlockRows(texels, src.image_src.data(), width, height, first / 8, last / 8);
+      break;
+    }
+  };
+  const u32 num_chunks = static_cast<u32>((num_rows + rows_per_chunk - 1) / rows_per_chunk);
+  if (on_gpu_thread && num_chunks > 1 && width * height >= min_parallel_texels &&
+      Rasterizer::StartChunks(decode_rows, num_chunks))
+  {
+    Rasterizer::FinishChunks();
+  }
+  else
+  {
+    for (u32 chunk = 0; chunk < num_chunks; chunk++)
+      decode_rows(chunk);
+  }
+}
+
+// DOLPHIN_SW_TEXDEC=check: decodes the level again with the per-texel decoder, which is the one
+// whose result is kept, and reports any difference.
+void CheckDecodedLevel(u32* texels, const LevelSource& src, int width, int height)
+{
+  static FILE* const s_log = [] {
+    const char* name = std::getenv("DOLPHIN_SW_TEXDEC_LOG");
+    return name ? std::fopen(name, "a") : nullptr;
+  }();
+  // By format: levels and texels decoded per texel only, and checked.
+  static u64 s_counts[16][4];
+  static u64 s_levels = 0;
+  static u64 s_mismatches = 0;
+
+  const size_t num_texels = size_t(width) * size_t(height);
+  const u32 format = static_cast<u32>(src.texfmt) & 15;
+  const bool checked = ChooseDecodePath(src, width, height) != DecodePath::PerTexel;
+  s_counts[format][checked ? 2 : 0]++;
+  s_counts[format][checked ? 3 : 1] += num_texels;
+  if (checked)
+  {
+    std::vector<u32> reference(num_texels);
+    for (int t = 0; t < height; t++)
+    {
+      for (int s = 0; s < width; s++)
+        DecodeTexel(src, s, t, reinterpret_cast<u8*>(&reference[size_t(t) * size_t(width) + s]));
+    }
+    if (std::memcmp(texels, reference.data(), num_texels * sizeof(u32)) != 0)
+    {
+      s_mismatches++;
+      size_t i = 0;
+      while (texels[i] == reference[i])
+        i++;
+      if (s_log)
+      {
+        std::fprintf(s_log, "MISMATCH format %u tlut %u size %dx%d texel %zu: %08x, expected %08x\n",
+                     format, static_cast<u32>(src.tlutfmt), width, height, i, texels[i],
+                     reference[i]);
+        std::fflush(s_log);
+      }
+      std::memcpy(texels, reference.data(), num_texels * sizeof(u32));
+    }
+  }
+
+  if (s_log && (++s_levels & 255) == 0)
+  {
+    std::fprintf(s_log, "levels %llu mismatches %llu;", static_cast<unsigned long long>(s_levels),
+                 static_cast<unsigned long long>(s_mismatches));
+    for (u32 f = 0; f < 16; f++)
+    {
+      if (s_counts[f][0] + s_counts[f][2] == 0)
+        continue;
+      std::fprintf(s_log, " format %u: per texel %llu levels %llu texels, checked %llu levels %llu texels;",
+                   f, static_cast<unsigned long long>(s_counts[f][0]),
+                   static_cast<unsigned long long>(s_counts[f][1]),
+                   static_cast<unsigned long long>(s_counts[f][2]),
+                   static_cast<unsigned long long>(s_counts[f][3]));
+    }
+    std::fprintf(s_log, "\n");
+    std::fflush(s_log);
+  }
 }
 
 // on_gpu_thread: whether this is the GPU thread, which may decode on the vertex helper threads.
@@ -380,40 +807,44 @@ const DecodedLevel* LookupLevel(const BPMemory& bp, u8 texmap, s32 mip, bool on_
     if (IsColorIndexed(src.texfmt))
       hashed_src.tlut = tlut;
 
-    DecodedLevel level;
-    level.width = width;
-    level.height = height;
-    level.texels.resize(size_t(width) * size_t(height));
-    // Rows are independent of each other, so large levels are decoded on the helper threads.
-    constexpr int ROWS_PER_CHUNK = 8;
-    const auto decode_rows = [&](u32 chunk) {
-      const int first = static_cast<int>(chunk) * ROWS_PER_CHUNK;
-      const int last = std::min(first + ROWS_PER_CHUNK, height);
-      for (int t = first; t < last; t++)
-      {
-        for (int s = 0; s < width; s++)
-        {
-          DecodeTexel(hashed_src, s, t,
-                      reinterpret_cast<u8*>(&level.texels[size_t(t) * size_t(width) + s]));
-        }
-      }
-    };
-    const u32 num_chunks = static_cast<u32>((height + ROWS_PER_CHUNK - 1) / ROWS_PER_CHUNK);
-    if (on_gpu_thread && num_chunks > 1 && width * height >= 4096 &&
-        Rasterizer::StartChunks(decode_rows, num_chunks))
-    {
-      Rasterizer::FinishChunks();
-    }
-    else
-    {
-      for (u32 chunk = 0; chunk < num_chunks; chunk++)
-        decode_rows(chunk);
-    }
-    s_cache_bytes += level.texels.size() * sizeof(u32);
-    it = s_cache.emplace(key, std::move(level)).first;
+    // The decoder writes every byte of every texel for the real formats only: for other values
+    // of the format it writes nothing or (XFB) one byte somewhere further on, at most a quarter
+    // of the level's size beyond its end, and what it doesn't write has to read as zero. As rows
+    // write into other rows there, this can't be left to the decoding of each row.
+    const size_t num_texels = size_t(width) * size_t(height);
+    const bool valid_format = IsValidTextureFormat(src.texfmt);
+    const size_t bytes = num_texels * (valid_format ? 4 : 5);
+    u32* const texels = AllocateTexels(bytes);
+    if (!valid_format) [[unlikely]]
+      std::memset(texels, 0, bytes);
+    else if (GetTexDecMode() == TexDecMode::Poison)
+      std::fill_n(texels, num_texels, 0xdeadbeef);
+
+    DecodeLevel(texels, hashed_src, width, height, on_gpu_thread);
+    if (GetTexDecMode() == TexDecMode::Check)
+      CheckDecodedLevel(texels, hashed_src, width, height);
+
+    it = s_cache.try_emplace(key).first;
+    CacheEntry& entry = it->second;
+    entry.level.texels = texels;
+    entry.level.width = width;
+    entry.level.height = height;
+    entry.last_used_batch = s_batch_counter;
+    entry.key = &it->first;
+    entry.bytes = bytes;
+    LruPushBack(entry);
+    s_cache_bytes.fetch_add(bytes, std::memory_order_relaxed);
+    return &entry.level;
   }
-  it->second.last_used_batch = s_batch_counter;
-  return &it->second;
+
+  CacheEntry& entry = it->second;
+  if (entry.last_used_batch != s_batch_counter)
+  {
+    entry.last_used_batch = s_batch_counter;
+    LruRemove(entry);
+    LruPushBack(entry);
+  }
+  return &entry.level;
 }
 
 inline const DecodedLevel& GetLevel(const BatchState& state, u8 texmap, s32 mip)
@@ -486,33 +917,32 @@ void ResolveTextures(BatchState& state)
 
 bool NeedsEviction()
 {
-  return s_cache_bytes > MAX_CACHE_BYTES;
+  return s_cache_bytes.load(std::memory_order_relaxed) > MAX_CACHE_BYTES;
 }
 
 void Evict()
 {
-  // Called while no rasterization is in progress.
   std::lock_guard lock(s_cache_mutex);
+  EvictTo(TRIM_CACHE_BYTES);
+}
 
-  // Evict everything that wasn't used recently.
-  std::erase_if(s_cache, [](const auto& item) {
-    if (s_batch_counter - item.second.last_used_batch < 1000)
-      return false;
-    s_cache_bytes -= item.second.texels.size() * sizeof(u32);
-    return true;
-  });
-  if (s_cache_bytes > MAX_CACHE_BYTES)
-  {
-    s_cache.clear();
-    s_cache_bytes = 0;
-  }
+void Trim()
+{
+  if (s_cache_bytes.load(std::memory_order_relaxed) <= TRIM_CACHE_BYTES)
+    return;
+  Evict();
 }
 
 void ClearCache()
 {
   std::lock_guard lock(s_cache_mutex);
   s_cache.clear();
-  s_cache_bytes = 0;
+  s_lru_head = s_lru_tail = nullptr;
+  s_cache_bytes.store(0, std::memory_order_relaxed);
+  for (const FreeTexels& buffer : s_free_texels)
+    DeleteTexels(buffer.texels);
+  s_free_texels.clear();
+  s_free_texels_bytes = 0;
 }
 
 void SampleMip(const BatchState& state, s32 s, s32 t, s32 mip, bool linear, u8 texmap, u8* sample)
@@ -648,7 +1078,7 @@ DOLPHIN_FORCE_INLINE __m128i Channel4(__m128i texels, int i)
 
 DOLPHIN_FORCE_INLINE __m128i Fetch4(const DecodedLevel& level, __m128i index)
 {
-  const u32* texels = level.texels.data();
+  const u32* texels = level.texels;
   return _mm_setr_epi32(static_cast<int>(texels[static_cast<u32>(_mm_cvtsi128_si32(index))]),
                         static_cast<int>(texels[static_cast<u32>(_mm_extract_epi32(index, 1))]),
                         static_cast<int>(texels[static_cast<u32>(_mm_extract_epi32(index, 2))]),

@@ -1254,6 +1254,10 @@ void Sync()
 {
   SWFrontEnd::Drain();
   s_pool.Sync();
+  // Nothing is queued or being rasterized now, so no batch refers to the texture cache. (Not so
+  // in WaitForIdle, which other threads call, nor in s_pool.Sync, which also runs while a batch
+  // is being drawn.)
+  TextureSampler::Trim();
 }
 
 void WaitForIdle()
