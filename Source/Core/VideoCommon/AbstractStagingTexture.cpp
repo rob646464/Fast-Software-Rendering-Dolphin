@@ -46,9 +46,11 @@ void AbstractStagingTexture::ReadTexels(const MathUtil::Rectangle<int>& rect, vo
   current_ptr += rect.top * m_map_stride;
   current_ptr += rect.left * m_texel_size;
 
-  // Optimal path: same dimensions, same stride.
+  // Optimal path: same dimensions, same stride, and nothing between the rows. (The software
+  // renderer maps the staging texture of an EFB copy with the stride of the copy, which can be
+  // more than the length of a row. What lies between the rows isn't part of the copy.)
   if (rect.left == 0 && static_cast<u32>(rect.right) == m_config.width &&
-      m_map_stride == out_stride)
+      m_map_stride == out_stride && m_map_stride <= rect.GetWidth() * m_texel_size)
   {
     std::memcpy(out_ptr, current_ptr, m_map_stride * rect.GetHeight());
     return;
